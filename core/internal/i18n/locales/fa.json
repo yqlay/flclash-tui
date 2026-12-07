@@ -1,4 +1,7 @@
 {
+  "ssh.reconnecting": "در حال اتصال مجدد",
+  "ssh.waiting_for_forward": "در انتظار SSH",
+  "ssh.recovery_control": "Enter برای قطع اتصال",
   "preferences.save_failed": "ذخیرهٔ وضعیت رابط کاربری ممکن نشد: %s",
   "settings.draft_conflict": "پیش‌نویس تنظیمات تداخل دارد؛ ورودی حفظ شد. پیش از ذخیره، ویرایش را لغو و پیکربندی فعلی را دوباره بارگذاری کنید.",
   "ui.00b20e67e88d": "SSH پروفایل‌ها در دسترس نیست: %s",

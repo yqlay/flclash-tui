@@ -1,4 +1,7 @@
 {
+  "ssh.reconnecting": "Menyambung ulang",
+  "ssh.waiting_for_forward": "Menunggu SSH",
+  "ssh.recovery_control": "Enter memutuskan",
   "preferences.save_failed": "Tidak dapat menyimpan status antarmuka: %s",
   "settings.draft_conflict": "Draf pengaturan bertentangan; masukan disimpan. Batalkan penyuntingan dan muat ulang konfigurasi saat ini sebelum menyimpan.",
   "ui.00b20e67e88d": "SSH Profil Tidak tersedia: %s",

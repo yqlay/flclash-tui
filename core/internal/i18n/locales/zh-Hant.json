@@ -1,4 +1,7 @@
 {
+  "ssh.reconnecting": "正在重連",
+  "ssh.waiting_for_forward": "等待 SSH 恢復",
+  "ssh.recovery_control": "Enter 中斷連線",
   "preferences.save_failed": "無法儲存介面狀態：%s",
   "settings.draft_conflict": "設定草稿衝突，已保留輸入。請取消編輯並重新載入目前設定後再儲存。",
   "ui.00b20e67e88d": "SSH 設定無法使用：%s",

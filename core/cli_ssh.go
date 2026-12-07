@@ -71,6 +71,8 @@ type cliSSHTunnelState struct {
 	Kind             string    `json:"kind"`
 	AutoCreated      bool      `json:"auto_created,omitempty"`
 	Reverse          bool      `json:"reverse,omitempty"`
+	CaptureJump      *string   `json:"capture_jump,omitempty"`
+	Recover          bool      `json:"recover,omitempty"`
 	StartedAt        time.Time `json:"started_at"`
 	StatePath        string    `json:"-"`
 	Pending          bool      `json:"pending,omitempty"`
@@ -102,6 +104,7 @@ type cliSSHProfileView struct {
 	Reverse       bool      `json:"reverse,omitempty"`
 	Attachable    bool      `json:"attachable,omitempty"`
 	Ready         bool      `json:"ready"`
+	Recovering    bool      `json:"recovering,omitempty"`
 	SocksPort     int       `json:"socks_port,omitempty"`
 	StartedAt     time.Time `json:"started_at,omitempty"`
 	LastError     string    `json:"last_error,omitempty"`
@@ -324,7 +327,7 @@ func printSSHManagementUsage(w io.Writer) {
 	fmt.Fprintln(w, "`ssh add` with no arguments and `ssh edit NAME` open an interactive prompt.")
 	fmt.Fprintln(w, "`ssh connect` and `flc ssh COMMAND` use the default profile, or the only profile, when NAME is omitted.")
 	fmt.Fprintln(w, "`ssh attach` captures a SOCKS already on this machine (`ssh -D` / ControlMaster, or inbound `ssh -R`). `ssh connect` starts or reuses a tunnel to a saved host.")
-	fmt.Fprintln(w, "A broken persistent tunnel is rebuilt automatically before `flc ssh COMMAND` runs.")
+	fmt.Fprintln(w, "Persistent SSH tunnels recover in the background on the same local proxy address.")
 }
 
 var (
@@ -465,6 +468,11 @@ func ensureCLIPersistentSSHTunnel(name string) (cliSSHTunnelState, error) {
 		(name == "" || strings.EqualFold(state.Name, name)) {
 		return state, nil
 	}
+	if active && (name == "" || strings.EqualFold(state.Name, name)) {
+		if _, supervised := cliSSHRecoveryStatus(state); supervised {
+			return waitCLISSHRecovery(context.Background(), state)
+		}
+	}
 	if name == "" && active {
 		name = state.Name
 	}
@@ -574,7 +582,7 @@ func printFLCSSHUsage(w io.Writer) {
 	fmt.Fprintln(w, "  flc ssh COMMAND [ARG...]")
 	fmt.Fprintln(w, "  flc ssh [-d|--direct] [-u NAME|--use NAME] COMMAND [ARG...]")
 	fmt.Fprintln(w, "Without -u, a persistent tunnel is opened for the default or only SSH profile.")
-	fmt.Fprintln(w, "A broken persistent tunnel is rebuilt before the command runs.")
+	fmt.Fprintln(w, "Persistent tunnels reconnect on the same local proxy address. Captured forwards wait for the original SSH client.")
 	fmt.Fprintln(w, "-u creates a temporary tunnel which is always closed after the command.")
 	fmt.Fprintln(w, "Without -d, the SSH host decides whether Clash/TUN/routing handles the flow.")
 	fmt.Fprintln(w, "-d fails closed when the SSH host reports a transparent FlClash TUN.")
@@ -719,6 +727,12 @@ func cliSSHListCommand(args []string) error {
 				view.SocksPort,
 				configured,
 			)
+		} else if view.Recovering {
+			status = "RECONNECTING"
+			if view.Attached {
+				status = "WAITING"
+			}
+			endpoint = fmt.Sprintf(" · HTTP/SOCKS 127.0.0.1:%d", view.SocksPort)
 		} else if view.Connected {
 			status, endpoint = "BROKEN", fmt.Sprintf(
 				" · HTTP/SOCKS 127.0.0.1:%d unavailable",

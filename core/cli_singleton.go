@@ -52,8 +52,8 @@ func wrapCLIFileLock(inner *clipaths.FileLock) *cliFileLock {
 	}
 }
 
-func syncCLIRuntimeOverride() {
-	clipaths.DirectoryOverride = cliRuntimeDirectoryOverride
+func cliRuntimePaths() clipaths.Runtime {
+	return clipaths.Runtime{DirectoryOverride: cliRuntimeDirectoryOverride}
 }
 
 func resolvePaths(configArg, directoryArg string) (cliPaths, error) {
@@ -61,8 +61,7 @@ func resolvePaths(configArg, directoryArg string) (cliPaths, error) {
 }
 
 func cliRuntimeDirectory() (string, error) {
-	syncCLIRuntimeOverride()
-	return clipaths.RuntimeDirectory()
+	return cliRuntimePaths().RuntimeDirectory()
 }
 
 func cliPathOwnedByCurrentUser(info os.FileInfo) bool {
@@ -70,23 +69,19 @@ func cliPathOwnedByCurrentUser(info os.FileInfo) bool {
 }
 
 func ensureCLIRuntimeDirectory() (string, error) {
-	syncCLIRuntimeOverride()
-	return clipaths.EnsureRuntimeDirectory()
+	return cliRuntimePaths().EnsureRuntimeDirectory()
 }
 
 func cliRuntimeLockPath() (string, error) {
-	syncCLIRuntimeOverride()
-	return clipaths.RuntimeLockPath()
+	return cliRuntimePaths().RuntimeLockPath()
 }
 
 func cliServiceSocketPath() (string, error) {
-	syncCLIRuntimeOverride()
-	return clipaths.SocketPath(tuiServiceSocketFilename)
+	return cliRuntimePaths().SocketPath(tuiServiceSocketFilename)
 }
 
 func acquireCLIBackendLock(owner cliProcessOwner) (*cliFileLock, error) {
-	syncCLIRuntimeOverride()
-	lock, err := clipaths.AcquireBackendLock(owner)
+	lock, err := cliRuntimePaths().AcquireBackendLock(owner)
 	if err != nil {
 		return nil, wrapCLILockError(err)
 	}
@@ -94,7 +89,6 @@ func acquireCLIBackendLock(owner cliProcessOwner) (*cliFileLock, error) {
 }
 
 func acquireCLIFileLock(path string, owner cliProcessOwner) (*cliFileLock, error) {
-	syncCLIRuntimeOverride()
 	lock, err := clipaths.AcquireFileLock(path, owner)
 	if err != nil {
 		return nil, wrapCLILockError(err)
@@ -103,8 +97,7 @@ func acquireCLIFileLock(path string, owner cliProcessOwner) (*cliFileLock, error
 }
 
 func adoptCLIBackendLock(file *os.File, owner cliProcessOwner) (*cliFileLock, error) {
-	syncCLIRuntimeOverride()
-	lock, err := clipaths.AdoptBackendLock(file, owner)
+	lock, err := cliRuntimePaths().AdoptBackendLock(file, owner)
 	if err != nil {
 		return nil, wrapCLILockError(err)
 	}
@@ -156,8 +149,7 @@ func readCLIProcessOwner(path string) cliProcessOwner {
 }
 
 func registerCLIFrontend(homeDir, configPath string) (*cliFrontendSession, []cliProcessOwner, error) {
-	syncCLIRuntimeOverride()
-	session, existing, err := clipaths.RegisterFrontend(homeDir, configPath)
+	session, existing, err := cliRuntimePaths().RegisterFrontend(homeDir, configPath)
 	if err != nil {
 		return nil, nil, wrapCLILockError(err)
 	}
@@ -177,13 +169,11 @@ func (s *cliFrontendSession) close() {
 }
 
 func listCLIFrontends() ([]cliProcessOwner, error) {
-	syncCLIRuntimeOverride()
-	return clipaths.ListFrontends()
+	return cliRuntimePaths().ListFrontends()
 }
 
 func activeCLIBackendOwner() (cliProcessOwner, bool, error) {
-	syncCLIRuntimeOverride()
-	return clipaths.ActiveBackendOwner()
+	return cliRuntimePaths().ActiveBackendOwner()
 }
 
 func cliTTYName() string {

@@ -173,7 +173,7 @@ flclash ssh import                 # 从 ~/.ssh/config 导入 Host
 flclash ssh add home host --user user --password --local-port 1080
 flclash ssh default home
 flclash ssh attach                 # 捕捉已有 ControlMaster、ssh -D / VS Code SOCKS 或 ssh -R 反向代理，不新建登录
-flc ssh curl https://example.com   # 自动连接默认配置；断线会重建隧道
+flc ssh curl https://example.com   # 自动连接默认配置，断线后在原本地端口恢复
 
 # 默认交给 host 的网络策略；-d 只在 host 的 FlClash TUN 关闭时允许直连
 flc ssh -d curl https://example.com
@@ -183,9 +183,9 @@ flclash ssh test                   # 打开隧道并做 SOCKS5 握手
 flclash ssh disconnect home        # 只关 SSH；flclash backend stop 不停隧道
 ```
 
-没有已打开的隧道时，`flc ssh` 会连接默认（或唯一）配置并保持为持久隧道。TUI 的 **SSH** 页同样能管理配置；`u` 将当前项标为默认。`flc ssh -d` 在远端透明 TUN 开启、状态未知或版本不兼容时会拒绝执行。WSL 不要直接用权限显示为 `0777` 的 `/mnt/c/...` 私钥，先复制到 `~/.ssh/` 并 `chmod 600`。
+没有已打开的隧道时，`flc ssh` 会打开默认（或唯一）配置并保持连接。断线后，自建隧道在后台重连，已捕获的 `ssh -R` 等待发起端恢复原转发端口。两种情况都会保留本地代理端口，方便还在运行的程序继续发送新请求。TUI 的 **SSH** 页按 `u` 可将选中项设为默认。`flc ssh -d` 在远端透明 TUN 开启、状态未知或版本不兼容时会拒绝执行。WSL 中可把权限显示为 `0777` 的 `/mnt/c/...` 私钥复制到 `~/.ssh/` 后运行 `chmod 600`。详见 [SSH 用法](CLI_LINUX.md#ssh-reverse-proxy)。
 
-SSH 配置列表的 ↑↓ 只移动高亮，Enter 才连接或切换下方仪表盘。SSH 页的速度和流量图统计该隧道的本地转发流量；Dashboard 统计 Mihomo Core，二者独立。连接中的配置可以查看，但保存修改前需要先断开。
+在 SSH 详情区按 `Esc` 回到列表，选中目标配置后按 `Enter` 直接切换。目标隧道就绪后才接管。两份配置使用相同的固定本地代理端口时，应用可以继续通过原地址发新请求。SSH 页统计该隧道的转发流量，Dashboard 统计 Mihomo Core 的流量。连接中的配置可以查看，断开后可保存修改。
 
 完整 SSH 字段、密钥口令、Jump 和 Dashboard 测速见 [CLI_LINUX.md](CLI_LINUX.md)。
 

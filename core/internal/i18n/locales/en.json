@@ -1,4 +1,7 @@
 {
+  "ssh.reconnecting": "RECONNECTING",
+  "ssh.waiting_for_forward": "WAITING FOR SSH",
+  "ssh.recovery_control": "Enter disconnects",
   "preferences.save_failed": "Could not save TUI view state: %s",
   "settings.draft_conflict": "Settings draft conflict; input kept. Cancel editing and reload the current configuration before saving.",
   "ui.00b20e67e88d": "SSH profiles unavailable: %s",

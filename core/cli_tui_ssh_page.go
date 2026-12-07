@@ -315,6 +315,10 @@ func (m *tuiModel) syncSSHDetailRowStatus() {
 		return
 	}
 	index := m.sshDetailProfileIndex()
+	if index >= 0 && m.snapshot.SSHProfiles[index].Recovering {
+		m.snapshot.setStatus(newTUIMessage("ssh.recovery_control"))
+		return
+	}
 	if index >= 0 && m.snapshot.SSHProfiles[index].Connected && m.snapshot.SSHProfiles[index].Ready {
 		m.snapshot.setStatus(newTUIMessage("ui.4bb703bee905", m.snapshot.SSHProfiles[index].Name))
 		return

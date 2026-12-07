@@ -24,6 +24,7 @@ const (
 	cliSSHCaptureMasterKind       = "master"
 	cliSSHCaptureSOCKSKind        = "socks"
 	cliSSHCaptureReverseSOCKSKind = "reverse-socks"
+	cliSSHReverseProfilePrefix    = "sshd-reverse-"
 )
 
 type cliSSHCaptureCandidate struct {
@@ -289,7 +290,7 @@ func captureSOCKSCandidatesFromSSHProcess(pid int, args []string) []cliSSHCaptur
 }
 
 func parseSSHCommandLine(args []string) cliSSHParsedCommand {
-	parsed := cliSSHParsedCommand{Port: 22}
+	var parsed cliSSHParsedCommand
 	expanded := expandSSHCommandArguments(args)
 loop:
 	for index := 1; index < len(expanded); index++ {
@@ -479,14 +480,14 @@ func enrichSSHParsedCommand(parsed cliSSHParsedCommand) cliSSHParsedCommand {
 		return parsed
 	}
 	resolved, ok := resolveSSHGConfig(parsed)
+	if parsed.Port == 0 {
+		parsed.Port = normalizeCLISSHCapturePort(resolved.Port)
+	}
 	if !ok {
 		return parsed
 	}
 	if parsed.User == "" {
 		parsed.User = resolved.User
-	}
-	if (parsed.Port == 0 || parsed.Port == 22) && resolved.Port > 0 {
-		parsed.Port = resolved.Port
 	}
 	if parsed.Jump == "" {
 		parsed.Jump = resolved.Jump
@@ -1034,8 +1035,10 @@ func captureCLISSHCandidateContext(parent context.Context, candidate cliSSHCaptu
 	switch candidate.Kind {
 	case cliSSHCaptureSOCKSKind, cliSSHCaptureReverseSOCKSKind:
 		autoCreated := candidate.Kind == cliSSHCaptureReverseSOCKSKind && wasCreated
-		state, already, attachErr := attachCLISSHSocksProfile(profile, candidate.SocksPort, autoCreated, candidate.Kind == cliSSHCaptureReverseSOCKSKind)
-		if attachErr != nil && autoCreated {
+		capture := cliSSHSOCKSCaptureState(candidate, autoCreated)
+		state, already, attachErr := attachCLISSHSocksProfile(profile, candidate.SocksPort, capture)
+		if attachErr != nil && autoCreated &&
+			(filepath.Base(state.StatePath) != cliSSHPersistentStateFile || !strings.EqualFold(state.Name, profile.Name)) {
 			attachErr = errors.Join(attachErr, deleteCLISSHProfileConfigOnly(profile.Name))
 		}
 		return state, already, attachErr
@@ -1310,7 +1313,7 @@ func discoverReverseSocksCandidates() []cliSSHCaptureCandidate {
 		}
 		username := firstNonEmpty(currentUserName(), "ssh")
 		candidates = append(candidates, cliSSHCaptureCandidate{
-			Name:      fmt.Sprintf("sshd-reverse-%d", port),
+			Name:      cliSSHReverseProfilePrefix + strconv.Itoa(port),
 			Username:  username,
 			Host:      host,
 			Port:      22,

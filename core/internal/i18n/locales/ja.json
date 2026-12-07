@@ -1,4 +1,7 @@
 {
+  "ssh.reconnecting": "再接続中",
+  "ssh.waiting_for_forward": "SSH の復旧待ち",
+  "ssh.recovery_control": "Enter で切断",
   "preferences.save_failed": "画面の状態を保存できませんでした: %s",
   "settings.draft_conflict": "設定の下書きが競合しています。入力は保持されました。編集をキャンセルし、現在の設定を再読み込みしてから保存してください。",
   "ui.00b20e67e88d": "SSH プロファイル 利用不可: %s",

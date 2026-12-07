@@ -1,3 +1,11 @@
+## FlClash TUI v1.0.3
+
+- Reconnect managed SSH tunnels in the background while keeping the local proxy address. Capture can find a replacement SOCKS listener for the same SSH host and jump host. Captured reverse tunnels resume when the client restores their original reverse port.
+- Switch directly between SSH profiles from the TUI. FlClash prepares the new tunnel before switching. Profiles with the same fixed local proxy port let running apps send new requests through the new tunnel.
+- Give temporary `flc ssh -u` commands an HTTP/SOCKS proxy and include their flows in Connections and History, including commands that finish between History samples.
+- Honor SSH ports from the OpenSSH config, retain access to Backend when `/run/user/<UID>` appears after startup, and cancel pending SSH work on full exit.
+- After upgrading, restart Backend and reconnect existing SSH tunnels to start the new relay.
+
 ## FlClash TUI v1.0.2
 
 - Fit the Dashboard and SSH speed charts with the original quadratic. Each interior sample is only a control point, the segment ends at the midpoint toward the next sample, and a straight segment reaches the last sample. An interior peak is rounded below that sample. The last sample still reaches the top of the plot.

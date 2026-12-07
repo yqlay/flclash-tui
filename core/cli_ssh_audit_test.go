@@ -73,6 +73,7 @@ func TestSSHAuditWrappedChildSignalExitCode(t *testing.T) {
 }
 
 func TestSSHAuditCloseFlowFinalizesStalledUpstream(t *testing.T) {
+	useTestCLIRuntimeDirectory(t)
 	upstream := listenCLITestTCP(t)
 	defer upstream.Close()
 	accepted := make(chan net.Conn, 1)
@@ -100,6 +101,22 @@ func TestSSHAuditCloseFlowFinalizesStalledUpstream(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- relay.run() }()
 	defer func() { relay.stop(); <-done }()
+	directory, err := ensureCLISSHRuntimeDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerStart, err := linuxProcessStartTime(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := cliSSHTunnelState{
+		Kind: "transient", Pending: true, Port: publicPort, UpstreamPort: relay.upstreamPort,
+		OwnerPID: os.Getpid(), OwnerStart: ownerStart, RelayPID: os.Getpid(), RelayControl: relay.controlPath,
+		StatePath: filepath.Join(directory, "transient-test.json"),
+	}
+	if err := saveCLISSHTunnelState(state); err != nil {
+		t.Fatal(err)
+	}
 	client := dialCLITestHTTPConnect(t, publicPort, "example.test:443")
 	defer client.Close()
 	remote := <-accepted
@@ -110,7 +127,11 @@ func TestSSHAuditCloseFlowFinalizesStalledUpstream(t *testing.T) {
 	if _, err := io.ReadFull(remote, make([]byte, 7)); err != nil {
 		t.Fatal(err)
 	}
-	if err := relay.closeFlows("all"); err != nil {
+	live := loadCLISSHRelayFlows()
+	if len(live) != 1 || !live[0].Active {
+		t.Fatalf("temporary SSH flow missing from connection list: %+v", live)
+	}
+	if err := closeCLISSHRelayFlow(live[0].ID); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(300 * time.Millisecond)
@@ -152,7 +173,8 @@ func TestSSHAuditFailedSwitchPreservesReverseCaptureConfigAndDefault(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := attachCLISSHSocksTunnel(profile, upstream.Addr().(*net.TCPAddr).Port, true, true); err != nil {
+	if _, err := attachCLISSHSocksTunnel(profile, upstream.Addr().(*net.TCPAddr).Port,
+		cliSSHTunnelState{AutoCreated: true, Reverse: true}); err != nil {
 		t.Fatal(err)
 	}
 	startCLIPersistentSSHTunnelForOperation = func(cliSSHProfile) (cliSSHTunnelState, error) {
@@ -236,6 +258,46 @@ func TestSSHAuditCanceledConnectReclaimsPendingHelperAndAskpass(t *testing.T) {
 	}
 	if err := waitCLISSHPendingOperations(time.Second); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSSHShutdownCancelsForegroundOperation(t *testing.T) {
+	useTestCLIRuntimeDirectory(t)
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx, finish := beginCLISSHOperation(parent)
+	lock, err := lockCLISSHTunnelOperation()
+	if err != nil {
+		finish()
+		t.Fatal(err)
+	}
+	released := make(chan struct{})
+	go func() {
+		<-ctx.Done()
+		lock.release()
+		finish()
+		close(released)
+	}()
+	done := make(chan error, 1)
+	go func() { done <- stopAllCLISSHTunnels() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		cancel()
+		<-done
+		t.Fatal("SSH shutdown waited behind the active connection operation")
+	}
+	<-released
+	if !errors.Is(ctx.Err(), context.Canceled) {
+		t.Fatalf("connection operation was not canceled: %v", ctx.Err())
+	}
+	fresh, end := beginCLISSHOperation(context.Background())
+	defer end()
+	if err := fresh.Err(); err != nil {
+		t.Fatalf("a completed SSH shutdown blocked a new connection: %v", err)
 	}
 }
 
@@ -443,7 +505,8 @@ func TestSSHAuditDeleteConnectedAutoCaptureIsTransactional(t *testing.T) {
 	defer upstream.Close()
 	go acceptCLITestSOCKS(upstream)
 	startCLISSHRelayForOperation = func(state *cliSSHTunnelState) error { return startTestSSHRelay(t, state) }
-	if _, err := attachCLISSHSocksTunnel(profile, upstream.Addr().(*net.TCPAddr).Port, true, true); err != nil {
+	if _, err := attachCLISSHSocksTunnel(profile, upstream.Addr().(*net.TCPAddr).Port,
+		cliSSHTunnelState{AutoCreated: true, Reverse: true}); err != nil {
 		t.Fatal(err)
 	}
 	if err := deleteCLISSHProfile(profile.Name); err != nil {

@@ -452,6 +452,7 @@ func refreshTUISSH(snapshot *tuiSnapshot) {
 			Reverse:       view.Reverse,
 			Attachable:    view.Attachable,
 			Ready:         view.Ready,
+			Recovering:    view.Recovering,
 			SocksPort:     view.SocksPort,
 			StartedAt:     view.StartedAt,
 			Options:       append([]string(nil), view.Options...),

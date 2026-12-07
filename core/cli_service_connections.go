@@ -96,8 +96,7 @@ func closeTUIVisibleConnectionsForSource(
 	}
 	var failures []error
 	if id == "" && trafficSourceMatches(source, tuiTrafficSourceSSH) {
-		if err := closeAllCLISSHRelayFlows(); err != nil &&
-			!strings.Contains(err.Error(), "no SSH tunnel is connected") {
+		if err := closeAllCLISSHRelayFlows(); err != nil {
 			failures = append(failures, err)
 		}
 	}

@@ -1,4 +1,7 @@
 {
+  "ssh.reconnecting": "Täzeden birikýär",
+  "ssh.waiting_for_forward": "SSH garaşylýar",
+  "ssh.recovery_control": "Aýyrmak üçin Enter",
   "preferences.save_failed": "TUI görnüşiniň ýagdaýyny saklap bolmady: %s",
   "settings.draft_conflict": "Sazlama taslamasynda gapma-garşylyk bar; giriş saklandy. Ýatda saklamazdan öň redaktirlemäni ýatyryň we häzirki sazlamany täzeden ýükläň.",
   "ui.00b20e67e88d": "SSH Profiller Elýeterli däl: %s",

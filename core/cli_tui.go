@@ -176,6 +176,7 @@ type tuiSSHProfile struct {
 	Reverse       bool
 	Attachable    bool
 	Ready         bool
+	Recovering    bool
 	SocksPort     int
 	StartedAt     time.Time
 }

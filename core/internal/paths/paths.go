@@ -23,8 +23,11 @@ const (
 	frontendSessionFileMode = 0o600
 )
 
-// DirectoryOverride, when set, replaces the per-user runtime directory.
-var DirectoryOverride string
+// Runtime resolves one user's runtime files. The zero value uses the
+// per-user directory; tests can supply an isolated directory per call.
+type Runtime struct {
+	DirectoryOverride string
+}
 
 type Paths struct {
 	HomeDir    string
@@ -108,24 +111,32 @@ type FrontendSession struct {
 	Lock *FileLock
 }
 
-func RuntimeDirectory() (string, error) {
-	if DirectoryOverride != "" {
-		return filepath.Abs(DirectoryOverride)
+func (r Runtime) RuntimeDirectory() (string, error) {
+	if r.DirectoryOverride != "" {
+		return filepath.Abs(r.DirectoryOverride)
 	}
-	uid := os.Getuid()
-	runUserDirectory := filepath.Join(
-		"/run/user",
-		strconv.Itoa(uid),
-	)
-	if info, err := os.Stat(runUserDirectory); err == nil &&
-		info.IsDir() &&
-		OwnedByCurrentUser(info) {
-		return filepath.Join(runUserDirectory, "flclash"), nil
+	uid := strconv.Itoa(os.Getuid())
+	runUserDirectory := filepath.Join("/run/user", uid)
+	fallback := filepath.Join(os.TempDir(), "flclash-runtime-"+uid)
+	return selectRuntimeDirectory(runUserDirectory, fallback), nil
+}
+
+func selectRuntimeDirectory(runUserDirectory, fallback string) string {
+	if !ownedDirectory(runUserDirectory) {
+		return fallback
 	}
-	return filepath.Join(
-		os.TempDir(),
-		"flclash-runtime-"+strconv.Itoa(uid),
-	), nil
+	preferred := filepath.Join(runUserDirectory, "flclash")
+	// A login or a desktop service can create /run/user/<UID> after
+	// FlClash started using the fallback. Keep finding its existing sockets.
+	if !ownedDirectory(preferred) && ownedDirectory(fallback) {
+		return fallback
+	}
+	return preferred
+}
+
+func ownedDirectory(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.IsDir() && OwnedByCurrentUser(info)
 }
 
 func OwnedByCurrentUser(info os.FileInfo) bool {
@@ -133,8 +144,8 @@ func OwnedByCurrentUser(info os.FileInfo) bool {
 	return ok && int(stat.Uid) == os.Getuid()
 }
 
-func EnsureRuntimeDirectory() (string, error) {
-	directory, err := RuntimeDirectory()
+func (r Runtime) EnsureRuntimeDirectory() (string, error) {
+	directory, err := r.RuntimeDirectory()
 	if err != nil {
 		return "", err
 	}
@@ -164,24 +175,24 @@ func EnsureRuntimeDirectory() (string, error) {
 	return directory, nil
 }
 
-func RuntimeLockPath() (string, error) {
-	directory, err := RuntimeDirectory()
+func (r Runtime) RuntimeLockPath() (string, error) {
+	directory, err := r.RuntimeDirectory()
 	if err != nil {
 		return "", err
 	}
 	return filepath.Join(directory, RuntimeLockFilename), nil
 }
 
-func SocketPath(filename string) (string, error) {
-	directory, err := RuntimeDirectory()
+func (r Runtime) SocketPath(filename string) (string, error) {
+	directory, err := r.RuntimeDirectory()
 	if err != nil {
 		return "", err
 	}
 	return filepath.Join(directory, filename), nil
 }
 
-func AcquireBackendLock(owner ProcessOwner) (*FileLock, error) {
-	directory, err := EnsureRuntimeDirectory()
+func (r Runtime) AcquireBackendLock(owner ProcessOwner) (*FileLock, error) {
+	directory, err := r.EnsureRuntimeDirectory()
 	if err != nil {
 		return nil, err
 	}
@@ -219,8 +230,8 @@ func AcquireFileLock(path string, owner ProcessOwner) (*FileLock, error) {
 	return lock, nil
 }
 
-func AdoptBackendLock(file *os.File, owner ProcessOwner) (*FileLock, error) {
-	path, err := RuntimeLockPath()
+func (r Runtime) AdoptBackendLock(file *os.File, owner ProcessOwner) (*FileLock, error) {
+	path, err := r.RuntimeLockPath()
 	if err != nil {
 		return nil, err
 	}
@@ -287,12 +298,12 @@ func ReadProcessOwner(path string) ProcessOwner {
 	return owner
 }
 
-func RegisterFrontend(homeDir, configPath string) (*FrontendSession, []ProcessOwner, error) {
-	existing, err := ListFrontends()
+func (r Runtime) RegisterFrontend(homeDir, configPath string) (*FrontendSession, []ProcessOwner, error) {
+	existing, err := r.ListFrontends()
 	if err != nil {
 		return nil, nil, err
 	}
-	runtimeDirectory, err := EnsureRuntimeDirectory()
+	runtimeDirectory, err := r.EnsureRuntimeDirectory()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -332,8 +343,8 @@ func (s *FrontendSession) Close() {
 	s.Lock = nil
 }
 
-func ListFrontends() ([]ProcessOwner, error) {
-	runtimeDirectory, err := RuntimeDirectory()
+func (r Runtime) ListFrontends() ([]ProcessOwner, error) {
+	runtimeDirectory, err := r.RuntimeDirectory()
 	if err != nil {
 		return nil, err
 	}
@@ -387,8 +398,8 @@ func ListFrontends() ([]ProcessOwner, error) {
 	return owners, nil
 }
 
-func ActiveBackendOwner() (ProcessOwner, bool, error) {
-	path, err := RuntimeLockPath()
+func (r Runtime) ActiveBackendOwner() (ProcessOwner, bool, error) {
+	path, err := r.RuntimeLockPath()
 	if err != nil {
 		return ProcessOwner{}, false, err
 	}

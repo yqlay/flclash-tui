@@ -148,13 +148,17 @@ func (m *tuiModel) selectCurrent() tea.Cmd {
 			m.snapshot.SSHDetailName = profile.Name
 			m.snapshot.SSHDashboardFocus = true
 			m.snapshot.SSHDetailRow = tuiSSHTunnelRow
+			if profile.Recovering {
+				m.syncSSHDetailRowStatus()
+				return nil
+			}
 			if profile.Connected && profile.Ready {
 				m.snapshot.setStatus(newTUIMessage("ui.4bb703bee905", profile.Name))
 				return m.refreshSelectedSSHDashboard()
 			}
 			return m.runSelectedSSHAction("connect")
 		}
-		if profile.Connected && profile.Ready {
+		if profile.Connected && (profile.Ready || profile.Recovering) {
 			return m.runSelectedSSHAction("disconnect")
 		}
 		return m.runSelectedSSHAction("connect")

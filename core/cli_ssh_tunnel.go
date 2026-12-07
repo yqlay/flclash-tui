@@ -206,7 +206,7 @@ func startCLISSHTunnel(profile cliSSHProfile, kind string) (cliSSHTunnelState, e
 	configuredPort := configuredCLISSHLocalPort(profile, kind)
 	fixedPort := configuredPort > 0
 	attemptLimit := 3
-	if fixedPort {
+	if fixedPort || kind == "reconnect" {
 		attemptLimit = 1
 	}
 	for attempt := 0; attempt < attemptLimit; attempt++ {
@@ -340,15 +340,42 @@ func startCLISSHTunnel(profile cliSSHProfile, kind string) (cliSSHTunnelState, e
 }
 
 func startCLITransientSSHTunnel(profile cliSSHProfile) (cliSSHTunnelState, error) {
+	if cliSSHReverseProfilePort(profile.Name) != 0 {
+		return cliSSHTunnelState{}, errors.New("capture the inbound -R forward, then run flc ssh without -u")
+	}
+	ctx, finish := beginCLISSHOperation(profile.operationContext)
+	defer finish()
+	profile.operationContext = ctx
 	lock, err := lockCLISSHTunnelOperation()
 	if err != nil {
 		return cliSSHTunnelState{}, err
 	}
 	defer lock.release()
-	return startCLISSHTunnel(profile, "transient")
+	state, err := startCLISSHTunnel(profile, "transient")
+	if err != nil {
+		return state, err
+	}
+	// flc supplies an HTTP proxy URL, so temporary commands need the same
+	// HTTP/SOCKS relay as persistent commands. The OpenSSH port stays private.
+	state.operationContext = ctx
+	state.UpstreamPort = state.Port
+	state.Port, err = allocateCLISSHPublicPort(state.UpstreamPort)
+	if err == nil {
+		err = startCLISSHRelayForOperation(&state)
+	}
+	if err != nil {
+		return state, errors.Join(err, stopCLIStateTunnel(state))
+	}
+	state.operationContext = nil
+	return state, nil
 }
 
 func stopCLITransientSSHTunnel(state cliSSHTunnelState) error {
+	// Give Backend a final sample before removing the relay. Short commands
+	// can start and finish between two regular History collections.
+	if paths, err := resolvePaths("", ""); err == nil && state.RelayControl != "" {
+		_, _ = newTUIServiceClient(paths.HomeDir).history()
+	}
 	lock, err := waitCLISSHTunnelOperationLock(15 * time.Second)
 	if err != nil {
 		return err
@@ -387,8 +414,12 @@ func cliSSHTunnelArguments(
 		"-o", "ControlPersist=no",
 		"-o", "ExitOnForwardFailure=yes",
 		"-o", "ClearAllForwardings=yes",
-		"-o", "ServerAliveInterval=30",
-		"-o", "ServerAliveCountMax=3",
+	}
+	if !cliSSHOptionConfigured(profile.Options, "ServerAliveInterval") {
+		args = append(args, "-o", "ServerAliveInterval=10")
+	}
+	if !cliSSHOptionConfigured(profile.Options, "ServerAliveCountMax") {
+		args = append(args, "-o", "ServerAliveCountMax=3")
 	}
 	if !cliSSHOptionConfigured(profile.Options, "ConnectTimeout") {
 		args = append(args, "-o", "ConnectTimeout=15")
@@ -512,14 +543,29 @@ func cliSSHOptionConfigured(options []string, wantedKey string) bool {
 }
 
 func startCLIPersistentSSHTunnel(profile cliSSHProfile) (cliSSHTunnelState, error) {
-	ctx, cancel := context.WithTimeout(cliSSHOperationContext(profile.operationContext), cliSSHConnectTimeout)
+	state, err := prepareCLIPersistentSSHTunnel(profile, true, 0)
+	if err != nil {
+		return state, err
+	}
+	return persistCLISSHTunnelState(state)
+}
+
+func prepareCLIPersistentSSHTunnel(profile cliSSHProfile, withRelay bool, previousUpstream int) (cliSSHTunnelState, error) {
+	parent := cliSSHOperationContext(profile.operationContext)
+	ctx, cancel := context.WithTimeout(parent, cliSSHConnectTimeout)
 	defer cancel()
 	profile.operationContext = ctx
 	if err := ctx.Err(); err != nil {
 		return cliSSHTunnelState{}, err
 	}
 	if controlPath, ok := findCLILiveSSHMaster(profile); ok {
-		state, err := attachCLISSHTunnel(profile, controlPath)
+		var state cliSSHTunnelState
+		var err error
+		if withRelay {
+			state, err = prepareCLISSHMasterTunnel(profile, controlPath)
+		} else {
+			state, err = prepareCLISSHCapturedForward(profile, controlPath, previousUpstream)
+		}
 		if err != nil {
 			return cliSSHTunnelState{}, fmt.Errorf(
 				"reuse existing SSH connection %q: %w",
@@ -527,10 +573,12 @@ func startCLIPersistentSSHTunnel(profile cliSSHProfile) (cliSSHTunnelState, erro
 				err,
 			)
 		}
+		state.operationContext = parent
 		return state, nil
 	}
-	if port, ok := findCLILiveSSHSocks(profile); ok {
-		state, err := attachCLISSHSocksTunnel(profile, port)
+	if candidate, ok := findCLILiveSSHSocks(profile); ok {
+		capture := cliSSHSOCKSCaptureState(candidate, false)
+		state, err := prepareCLISSHSocksTunnel(profile, candidate.SocksPort, capture, withRelay)
 		if err != nil {
 			return cliSSHTunnelState{}, fmt.Errorf(
 				"reuse existing SSH SOCKS %q: %w",
@@ -538,14 +586,26 @@ func startCLIPersistentSSHTunnel(profile cliSSHProfile) (cliSSHTunnelState, erro
 				err,
 			)
 		}
+		state.operationContext = parent
 		return state, nil
 	}
-	state, err := startCLISSHTunnel(profile, "persistent")
+	if port := cliSSHReverseProfilePort(profile.Name); port != 0 {
+		return cliSSHTunnelState{}, fmt.Errorf("SSH %q is waiting for the client to restore its -R forward on port %d", profile.Name, port)
+	}
+	kind := "persistent"
+	if !withRelay {
+		kind = "reconnect"
+	}
+	state, err := startCLISSHTunnel(profile, kind)
 	if err != nil {
 		return cliSSHTunnelState{}, err
 	}
-	state.operationContext = ctx
-	return persistCLISSHTunnelState(state)
+	if !withRelay {
+		state.Kind = "persistent"
+		state.UpstreamPort = state.Port
+	}
+	state.operationContext = parent
+	return state, nil
 }
 
 func configuredCLISSHLocalPort(profile cliSSHProfile, kind string) int {
@@ -944,7 +1004,7 @@ func cliSSHTunnelAlive(sshPath string, state cliSSHTunnelState) bool {
 func cliSSHTunnelReady(state cliSSHTunnelState) bool {
 	if state.RelayControl != "" || state.RelayPID > 0 ||
 		(state.UpstreamPort > 0 && (state.Kind == "persistent" || cliSSHTunnelIsAttached(state.Kind))) {
-		return cliSSHSOCKSReady(cliSSHUpstreamPort(state)) && cliSSHRelayReady(state)
+		return cliSSHRelayReady(state)
 	}
 	return cliSSHSOCKSReady(state.Port)
 }
@@ -1031,16 +1091,23 @@ func probeCLIHTTPProxyHost(host string, port int, timeout time.Duration) error {
 }
 
 func probeCLISSHSOCKSHost(host string, port int, timeout time.Duration) error {
-	connection, err := net.DialTimeout(
-		"tcp",
-		net.JoinHostPort(host, strconv.Itoa(port)),
-		timeout,
-	)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return probeCLISSHSOCKSAddress(ctx, net.JoinHostPort(host, strconv.Itoa(port)))
+}
+
+func probeCLISSHSOCKSAddress(ctx context.Context, address string) error {
+	var dialer net.Dialer
+	connection, err := dialer.DialContext(ctx, "tcp", address)
 	if err != nil {
 		return err
 	}
 	defer connection.Close()
-	_ = connection.SetDeadline(time.Now().Add(timeout))
+	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
+	defer stop()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = connection.SetDeadline(deadline)
+	}
 	if _, err := connection.Write([]byte{5, 1, 0}); err != nil {
 		return err
 	}
@@ -1206,6 +1273,9 @@ func inspectCLIPersistentSSHTunnel(ownsOperationLock bool) (cliSSHTunnelState, b
 	if err != nil {
 		return state, false, err
 	}
+	if _, supervised := cliSSHRecoveryStatus(state); supervised {
+		return state, true, nil
+	}
 	if state.Kind == cliSSHAttachedSOCKSKind {
 		if cliSSHSOCKSReady(cliSSHUpstreamPort(state)) {
 			return state, true, nil
@@ -1319,15 +1389,20 @@ func stopCLIStateTunnel(state cliSSHTunnelState) error {
 }
 
 func stopAllCLISSHTunnels() error {
+	directory, err := ensureCLISSHRuntimeDirectory()
+	if err != nil {
+		return err
+	}
+	shutdown, err := lockCLISSHShutdown(directory)
+	if err != nil {
+		return err
+	}
+	defer shutdown.release()
 	lock, err := waitCLISSHTunnelOperationLock(15 * time.Second)
 	if err != nil {
 		return err
 	}
 	defer lock.release()
-	directory, err := ensureCLISSHRuntimeDirectory()
-	if err != nil {
-		return err
-	}
 	entries, err := os.ReadDir(directory)
 	if err != nil {
 		return err
@@ -1343,7 +1418,7 @@ func stopAllCLISSHTunnels() error {
 			if err := stopCLIStateTunnelForOperation(state); err != nil {
 				stopErrors = append(stopErrors, err)
 			}
-		} else {
+		} else if !os.IsNotExist(stateErr) {
 			stopErrors = append(
 				stopErrors,
 				fmt.Errorf("inspect SSH runtime state %q: %w", path, stateErr),
@@ -1354,6 +1429,20 @@ func stopAllCLISSHTunnels() error {
 		stopErrors = append(stopErrors, err)
 	}
 	return errors.Join(stopErrors...)
+}
+
+func lockCLISSHShutdown(directory string) (*cliFileLock, error) {
+	path := filepath.Join(directory, cliSSHShutdownLockFile)
+	owner := cliProcessOwner{Kind: "ssh-shutdown", PID: os.Getpid(), StartedAt: time.Now()}
+	deadline := time.Now().Add(time.Second)
+	for {
+		lock, err := acquireCLIFileLock(path, owner)
+		var busy *cliLockBusyError
+		if !errors.As(err, &busy) || time.Now().After(deadline) {
+			return lock, err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func runCLICommandWithSSHProxy(args []string, port int) error {

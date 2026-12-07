@@ -24,6 +24,9 @@ func cliSSHTunnelOwnsMaster(state cliSSHTunnelState) bool {
 }
 
 func findCLILiveSSHMaster(profile cliSSHProfile) (string, bool) {
+	if cliSSHReverseProfilePort(profile.Name) != 0 {
+		return "", false
+	}
 	sshPath, err := exec.LookPath("ssh")
 	if err != nil {
 		return "", false
@@ -126,7 +129,16 @@ func cliSSHMasterCheck(sshPath, controlPath string, profile cliSSHProfile) bool 
 }
 
 func attachCLISSHTunnel(profile cliSSHProfile, controlPath string) (cliSSHTunnelState, error) {
-	ctx, cancel := context.WithTimeout(cliSSHOperationContext(profile.operationContext), cliSSHConnectTimeout)
+	state, err := prepareCLISSHMasterTunnel(profile, controlPath)
+	if err != nil {
+		return state, err
+	}
+	return persistCLISSHTunnelState(state)
+}
+
+func prepareCLISSHMasterTunnel(profile cliSSHProfile, controlPath string) (cliSSHTunnelState, error) {
+	parent := cliSSHOperationContext(profile.operationContext)
+	ctx, cancel := context.WithTimeout(parent, cliSSHConnectTimeout)
 	defer cancel()
 	profile.operationContext = ctx
 	if err := ctx.Err(); err != nil {
@@ -234,7 +246,8 @@ func attachCLISSHTunnel(profile cliSSHProfile, controlPath string) (cliSSHTunnel
 				return state, errors.Join(err, stopCLIAttachedTunnel(state))
 			}
 			if cliSSHTunnelAlive(sshPath, state) {
-				return persistCLISSHTunnelState(state)
+				state.operationContext = parent
+				return state, nil
 			}
 			_ = waitCLISSHOperation(ctx, 50*time.Millisecond)
 		}
@@ -288,7 +301,7 @@ func stopCLIAttachedTunnel(state cliSSHTunnelState) error {
 
 func restoreCLIPreviousSSHTunnel(old cliSSHTunnelState, oldProfile cliSSHProfile) error {
 	if old.Kind == cliSSHAttachedSOCKSKind {
-		_, err := attachCLISSHSocksTunnel(oldProfile, old.UpstreamPort, old.AutoCreated, old.Reverse)
+		_, err := attachCLISSHSocksTunnel(oldProfile, old.UpstreamPort, old)
 		return err
 	}
 	if cliSSHTunnelOwnsMaster(old) {
@@ -311,15 +324,26 @@ func persistCLISSHTunnelState(state cliSSHTunnelState) (cliSSHTunnelState, error
 	if state.StatePath == persistentPath {
 		return state, nil
 	}
-	if err := os.Rename(state.StatePath, persistentPath); err != nil {
+	committed, err := publishCLISSHTunnelState(state, persistentPath)
+	if err != nil {
 		return cliSSHTunnelState{}, errors.Join(err, stopCLIStateTunnel(state))
 	}
-	state.StatePath = persistentPath
+	return committed, nil
+}
+
+func publishCLISSHTunnelState(state cliSSHTunnelState, path string) (cliSSHTunnelState, error) {
+	pendingPath := state.StatePath
+	state.StatePath = path
 	state.Pending = false
 	state.HelperPID, state.HelperStart, state.AskpassPath = 0, "", ""
 	state.operationContext = nil
+	// Publish a complete record in one atomic write. The previous tunnel
+	// stays published if the new record cannot be saved.
 	if err := saveCLISSHTunnelState(state); err != nil {
-		return cliSSHTunnelState{}, errors.Join(err, stopCLIStateTunnel(state))
+		return cliSSHTunnelState{}, err
+	}
+	if pendingPath != "" && pendingPath != path {
+		_ = os.Remove(pendingPath)
 	}
 	return state, nil
 }
@@ -357,8 +381,9 @@ func attachCLISSHProfileContext(parent context.Context, name string) (cliSSHTunn
 	}
 	controlPath, ok := findCLILiveSSHMaster(profile)
 	if !ok {
-		if port, socksOK := findCLILiveSSHSocks(profile); socksOK {
-			return attachCLISSHSocksLocked(profile, old, oldActive, port)
+		if candidate, socksOK := findCLILiveSSHSocks(profile); socksOK {
+			capture := cliSSHSOCKSCaptureState(candidate, false)
+			return attachCLISSHSocksLocked(profile, old, oldActive, candidate.SocksPort, capture)
 		}
 		err := fmt.Errorf(
 			"no OpenSSH ControlMaster or ssh -D SOCKS for %s; ordinary ssh sessions cannot be captured",
@@ -384,6 +409,16 @@ func attachCLISSHMasterLocked(
 ) (cliSSHTunnelState, bool, error) {
 	if err := validateCLISSHProfile(normalizeCLISSHProfile(profile)); err != nil {
 		return cliSSHTunnelState{}, false, err
+	}
+	if oldActive {
+		if _, supervised := cliSSHRecoveryStatus(old); supervised {
+			return switchCLISSHSupervised(profile, old, func(withRelay bool) (cliSSHTunnelState, error) {
+				if withRelay {
+					return prepareCLISSHMasterTunnel(profile, controlPath)
+				}
+				return prepareCLISSHCapturedForward(profile, controlPath, old.UpstreamPort)
+			})
+		}
 	}
 	var oldProfile cliSSHProfile
 	var err error
@@ -430,10 +465,17 @@ func attachCLISSHSocksLocked(
 	old cliSSHTunnelState,
 	oldActive bool,
 	socksPort int,
-	autoCreated ...bool,
+	capture cliSSHTunnelState,
 ) (cliSSHTunnelState, bool, error) {
 	if err := validateCLISSHProfile(normalizeCLISSHProfile(profile)); err != nil {
 		return cliSSHTunnelState{}, false, err
+	}
+	if oldActive {
+		if _, supervised := cliSSHRecoveryStatus(old); supervised {
+			return switchCLISSHSupervised(profile, old, func(withRelay bool) (cliSSHTunnelState, error) {
+				return prepareCLISSHSocksTunnel(profile, socksPort, capture, withRelay)
+			})
+		}
 	}
 	var oldProfile cliSSHProfile
 	var err error
@@ -452,7 +494,7 @@ func attachCLISSHSocksLocked(
 				fmt.Errorf("stop previous SSH tunnel %q: %w", old.Name, err)
 		}
 	}
-	state, err := attachCLISSHSocksTunnel(profile, socksPort, autoCreated...)
+	state, err := attachCLISSHSocksTunnel(profile, socksPort, capture)
 	if err != nil {
 		_ = saveCLISSHLastError(profile.Name, err.Error())
 		if oldActive {
@@ -475,7 +517,25 @@ func attachCLISSHSocksLocked(
 	return state, false, nil
 }
 
-func attachCLISSHSocksTunnel(profile cliSSHProfile, socksPort int, autoCreated ...bool) (cliSSHTunnelState, error) {
+func cliSSHSOCKSCaptureState(candidate cliSSHCaptureCandidate, autoCreated bool) cliSSHTunnelState {
+	capture := cliSSHTunnelState{AutoCreated: autoCreated, Reverse: candidate.Kind == cliSSHCaptureReverseSOCKSKind}
+	if !capture.Reverse {
+		// Capture may reuse a saved profile with a different ProxyJump.
+		// Reconnect must follow the actual SSH client that was selected.
+		capture.CaptureJump = &candidate.Jump
+	}
+	return capture
+}
+
+func attachCLISSHSocksTunnel(profile cliSSHProfile, socksPort int, capture cliSSHTunnelState) (cliSSHTunnelState, error) {
+	state, err := prepareCLISSHSocksTunnel(profile, socksPort, capture, true)
+	if err != nil {
+		return state, err
+	}
+	return persistCLISSHTunnelState(state)
+}
+
+func prepareCLISSHSocksTunnel(profile cliSSHProfile, socksPort int, capture cliSSHTunnelState, withRelay bool) (cliSSHTunnelState, error) {
 	if err := cliSSHOperationContext(profile.operationContext).Err(); err != nil {
 		return cliSSHTunnelState{}, err
 	}
@@ -485,6 +545,20 @@ func attachCLISSHSocksTunnel(profile cliSSHProfile, socksPort int, autoCreated .
 	}
 	if err := probeCLISSHSOCKS(socksPort, time.Second); err != nil {
 		return cliSSHTunnelState{}, fmt.Errorf("SSH SOCKS5 on 127.0.0.1:%d is unavailable: %w", socksPort, err)
+	}
+	state := cliSSHTunnelState{
+		Name:             profile.Name,
+		Destination:      formatCLISSHDestination(profile.Username, profile.Host),
+		UpstreamPort:     socksPort,
+		Kind:             cliSSHAttachedSOCKSKind,
+		AutoCreated:      capture.AutoCreated,
+		Reverse:          capture.Reverse,
+		CaptureJump:      capture.CaptureJump,
+		StartedAt:        time.Now(),
+		operationContext: profile.operationContext,
+	}
+	if !withRelay {
+		return state, nil
 	}
 	runtimeDirectory, err := ensureCLISSHRuntimeDirectory()
 	if err != nil {
@@ -510,23 +584,11 @@ func attachCLISSHSocksTunnel(profile cliSSHProfile, socksPort int, autoCreated .
 			return cliSSHTunnelState{}, err
 		}
 	}
-	isAutoCreated := len(autoCreated) > 0 && autoCreated[0]
-	isReverse := len(autoCreated) > 1 && autoCreated[1]
-	state := cliSSHTunnelState{
-		Name:             profile.Name,
-		Destination:      formatCLISSHDestination(profile.Username, profile.Host),
-		Port:             port,
-		UpstreamPort:     socksPort,
-		Kind:             cliSSHAttachedSOCKSKind,
-		AutoCreated:      isAutoCreated,
-		Reverse:          isReverse,
-		StartedAt:        time.Now(),
-		operationContext: profile.operationContext,
-		StatePath: filepath.Join(
-			runtimeDirectory,
-			fmt.Sprintf("%s-%d-%d.json", cliSSHAttachedSOCKSKind, os.Getpid(), time.Now().UnixNano()),
-		),
-	}
+	state.Port = port
+	state.StatePath = filepath.Join(
+		runtimeDirectory,
+		fmt.Sprintf("%s-%d-%d.json", cliSSHAttachedSOCKSKind, os.Getpid(), time.Now().UnixNano()),
+	)
 	if err := prepareCLISSHPendingState(&state); err != nil {
 		return state, err
 	}
@@ -542,7 +604,7 @@ func attachCLISSHSocksTunnel(profile cliSSHProfile, socksPort int, autoCreated .
 		_ = stopCLISSHAttachedSOCKS(state)
 		return state, fmt.Errorf("SSH SOCKS capture %q did not become ready", profile.Name)
 	}
-	return persistCLISSHTunnelState(state)
+	return state, nil
 }
 
 func stopCLISSHAttachedSOCKS(state cliSSHTunnelState) error {
@@ -574,19 +636,30 @@ func listCLISSHAttachCandidates() ([]string, error) {
 	return lines, nil
 }
 
-func findCLILiveSSHSocks(profile cliSSHProfile) (int, bool) {
+func findCLILiveSSHSocks(profile cliSSHProfile) (cliSSHCaptureCandidate, bool) {
 	profile = normalizeCLISSHProfile(profile)
+	if cliSSHReverseProfilePort(profile.Name) != 0 {
+		for _, candidate := range discoverReverseSocksCandidates() {
+			if strings.EqualFold(profile.Name, candidate.Name) {
+				return candidate, true
+			}
+		}
+		return cliSSHCaptureCandidate{}, false
+	}
 	for _, candidate := range discoverLiveSSHSocksCandidates() {
 		if sshCaptureProfileMatches(profile, candidate) {
-			return candidate.SocksPort, true
+			return candidate, true
 		}
 	}
-	for _, candidate := range discoverReverseSocksCandidates() {
-		if strings.EqualFold(profile.Name, candidate.Name) {
-			return candidate.SocksPort, true
-		}
+	return cliSSHCaptureCandidate{}, false
+}
+
+func cliSSHReverseProfilePort(name string) int {
+	port, ok := strings.CutPrefix(strings.ToLower(name), cliSSHReverseProfilePrefix)
+	if !ok {
+		return 0
 	}
-	return 0, false
+	return parseSSHPortValue(port, 0)
 }
 
 func attachCLISSHProfileAtPath(name, controlPath string) (cliSSHTunnelState, bool, error) {
@@ -613,13 +686,14 @@ func attachCLISSHProfileAtPathContext(parent context.Context, name, controlPath 
 	if err != nil {
 		return cliSSHTunnelState{}, false, err
 	}
-	if oldActive && strings.EqualFold(old.Name, profile.Name) && cliSSHTunnelReady(old) {
+	if oldActive && strings.EqualFold(old.Name, profile.Name) && old.Kind == cliSSHAttachedKind &&
+		old.ControlPath == controlPath && cliSSHTunnelReady(old) {
 		return old, true, nil
 	}
 	return attachCLISSHMasterLocked(profile, old, oldActive, controlPath)
 }
 
-func attachCLISSHSocksProfile(profile cliSSHProfile, socksPort int, autoCreated ...bool) (cliSSHTunnelState, bool, error) {
+func attachCLISSHSocksProfile(profile cliSSHProfile, socksPort int, capture cliSSHTunnelState) (cliSSHTunnelState, bool, error) {
 	lock, err := lockCLISSHTunnelOperation()
 	if err != nil {
 		return cliSSHTunnelState{}, false, err
@@ -629,10 +703,11 @@ func attachCLISSHSocksProfile(profile cliSSHProfile, socksPort int, autoCreated 
 	if err != nil {
 		return cliSSHTunnelState{}, false, err
 	}
-	if oldActive && strings.EqualFold(old.Name, profile.Name) && cliSSHTunnelReady(old) {
+	if oldActive && strings.EqualFold(old.Name, profile.Name) && old.Kind == cliSSHAttachedSOCKSKind &&
+		cliSSHUpstreamPort(old) == socksPort && old.Reverse == capture.Reverse && cliSSHTunnelReady(old) {
 		return old, true, nil
 	}
-	return attachCLISSHSocksLocked(profile, old, oldActive, socksPort, autoCreated...)
+	return attachCLISSHSocksLocked(profile, old, oldActive, socksPort, capture)
 }
 
 func cliSSHAttachCommand(args []string) error {

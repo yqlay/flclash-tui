@@ -258,19 +258,15 @@ func drawTUISSH(b *strings.Builder, snapshot tuiSnapshot, width, height int, lan
 			continue
 		}
 		profile := snapshot.SSHProfiles[index]
-		status := tr("ui.5541de951552")
+		status := tuiSSHListStatus(profile, language...)
 		color := tuiDim
 		if profile.NeedsUsername {
-			status = tr("ui.58be0d89a72e")
 			color = tuiYellow
 		} else if profile.Connected && profile.Ready {
-			status = tr("ui.1f914c4386c0")
-			if profile.Attached {
-				status = tr("ui.9448242431c8")
-			}
 			color = tuiGreen
+		} else if profile.Recovering {
+			color = tuiYellow
 		} else if profile.Connected {
-			status = tr("ui.d84771511dbe")
 			color = tuiRed
 		}
 		name := truncateTUI(profile.Name, 16)
@@ -306,6 +302,12 @@ func tuiSSHListStatus(profile tuiSSHProfile, language ...string) string {
 			return tr("ui.9448242431c8")
 		}
 		return tr("ui.1f914c4386c0")
+	}
+	if profile.Recovering {
+		if profile.Attached {
+			return tr("ssh.waiting_for_forward")
+		}
+		return tr("ssh.reconnecting")
 	}
 	if profile.Connected {
 		return tr("ui.d84771511dbe")
@@ -384,6 +386,9 @@ func tuiSSHTunnelStatus(profile tuiSSHProfile, language ...string) (string, stri
 			status = fmt.Sprintf(tr("ui.df84bd191b6e"), tuiSSHExitHost(profile, language...), profile.SocksPort)
 		}
 		statusColor = tuiGreen
+	} else if profile.Recovering {
+		status = tuiSSHListStatus(profile, language...)
+		statusColor = tuiYellow
 	} else if profile.Connected {
 		status = tr("ui.1f1ff003e81e")
 		if profile.SocksPort > 0 {
@@ -421,6 +426,8 @@ func drawTUISSHDetails(b *strings.Builder, snapshot tuiSnapshot, profile tuiSSHP
 		subtitle = tr("ssh.detail_row")
 	case profile.Connected && profile.Ready:
 		subtitle = tr("ui.1f7f4087d744")
+	case profile.Recovering:
+		subtitle = tr("ssh.recovery_control")
 	}
 	tuiTitle(b, tr("ui.7be2736a551d")+profile.Name, subtitle, width)
 	proxyValue := formatTUISSHProxyEndpoint(profile, language...)

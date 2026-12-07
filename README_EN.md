@@ -171,7 +171,7 @@ flclash ssh import                 # import Host entries from ~/.ssh/config
 flclash ssh add home host --user user --password --local-port 1080
 flclash ssh default home
 flclash ssh attach                 # capture a live ControlMaster, ssh -D / VS Code SOCKS, or ssh -R reverse proxy; never start a new login
-flc ssh curl https://example.com   # opens the default profile; rebuilds a broken tunnel
+flc ssh curl https://example.com   # opens the default profile; recovers on the same local port
 
 # Follow host policy by default; -d allows direct only when the host FlClash TUN is off
 flc ssh -d curl https://example.com
@@ -181,9 +181,9 @@ flclash ssh test                   # open the tunnel and run a SOCKS5 handshake
 flclash ssh disconnect home        # SSH only; flclash backend stop leaves tunnels up
 ```
 
-With no tunnel up, `flc ssh` connects the default (or only) profile and keeps it persistent. The TUI **SSH** page manages the same profiles; press `u` to star the default. `flc ssh -d` refuses when the remote transparent TUN is on, the state is unknown, or the version is incompatible. Under WSL, do not use a `/mnt/c/...` key that shows mode `0777`; copy it to `~/.ssh/` and `chmod 600` first.
+With no tunnel up, `flc ssh` connects the default (or only) profile and keeps it persistent. A managed tunnel reconnects in the background. A captured `ssh -R` waits for the client to restore its reverse port. Both keep the local proxy port available to running apps. Press `u` on the TUI **SSH** page to set the default. `flc ssh -d` requires the remote host to confirm that its transparent TUN is off. Under WSL, copy `/mnt/c/...` keys that show mode `0777` to `~/.ssh/` and run `chmod 600` first. See [SSH usage](CLI_LINUX.md#ssh-reverse-proxy).
 
-In the SSH profile list, ↑↓ only moves the highlight; Enter connects or switches the dashboard below. SSH speed and traffic measure local forwarding through that tunnel; the main Dashboard measures Mihomo Core separately. Connected profiles can be inspected, but must be disconnected before saving edits.
+Press `Esc` in the SSH detail pane to return to the list, then select the target profile and press `Enter` to switch. FlClash prepares the target tunnel before switching. With the same fixed local proxy port on both profiles, apps can send new requests through the original address. The SSH page shows tunnel traffic, and Dashboard shows Mihomo Core traffic. You can view a connected profile and save edits once it is disconnected.
 
 SSH fields, key passphrases, Jump, and Dashboard probes are documented in [CLI_LINUX.md](CLI_LINUX.md).
 

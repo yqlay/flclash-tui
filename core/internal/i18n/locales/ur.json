@@ -1,4 +1,7 @@
 {
+  "ssh.reconnecting": "دوبارہ جڑ رہا ہے",
+  "ssh.waiting_for_forward": "SSH کا انتظار",
+  "ssh.recovery_control": "رابطہ ختم کرنے کے لیے Enter",
   "preferences.save_failed": "انٹرفیس کی حالت محفوظ نہیں ہو سکی: %s",
   "settings.draft_conflict": "ترتیبات کے مسودے میں تضاد ہے؛ اندراج محفوظ ہے۔ محفوظ کرنے سے پہلے ترمیم منسوخ کریں اور موجودہ ترتیب دوبارہ لوڈ کریں۔",
   "ui.00b20e67e88d": "SSH پروفائلز دستیاب نہیں: %s",

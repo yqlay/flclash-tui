@@ -39,6 +39,10 @@ type cliSSHRelayStats struct {
 	ListenPort       int       `json:"listen_port"`
 	DirectListenPort int       `json:"direct_listen_port,omitempty"`
 	UpstreamPort     int       `json:"upstream_port"`
+	ForwardStartedAt time.Time `json:"forward_started_at,omitempty"`
+	Recover          bool      `json:"recover,omitempty"`
+	UpstreamReady    bool      `json:"upstream_ready,omitempty"`
+	RetryPaused      bool      `json:"retry_paused,omitempty"`
 	Upload           int64     `json:"upload"`
 	Download         int64     `json:"download"`
 	Connections      int64     `json:"connections"`
@@ -75,6 +79,7 @@ type cliSSHRelayFlowState struct {
 	chain     string
 	client    net.Conn
 	upstream  net.Conn
+	route     *cliSSHRelayRoute
 	closeOnce sync.Once
 	upload    atomic.Int64
 	download  atomic.Int64
@@ -85,6 +90,8 @@ type cliSSHRelay struct {
 	listenPort       int
 	directListenPort int
 	upstreamPort     int
+	recoveryPath     string
+	route            atomic.Pointer[cliSSHRelayRoute]
 	controlPath      string
 	profile          string
 	policyHome       string
@@ -131,6 +138,7 @@ func runCLISSHRelayCommand(args []string) error {
 	profile := fs.String("profile", "", "SSH profile name")
 	policyHome := fs.String("policy-home", "", "directory containing the SSH route list")
 	guardState := fs.String("guard-state", "", "pending SSH ownership record")
+	recoveryPath := fs.String("recover-state", "", "persistent SSH state to supervise")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -144,6 +152,10 @@ func runCLISSHRelayCommand(args []string) error {
 	if strings.TrimSpace(*controlPath) == "" || !filepath.IsAbs(*controlPath) {
 		return errors.New("invalid SSH relay control socket")
 	}
+	if *recoveryPath != "" && (!filepath.IsAbs(*recoveryPath) ||
+		filepath.Base(*recoveryPath) != cliSSHPersistentStateFile) {
+		return errors.New("invalid SSH recovery state path")
+	}
 	home := filepath.Clean(strings.TrimSpace(*policyHome))
 	if !filepath.IsAbs(home) {
 		home = ""
@@ -151,6 +163,7 @@ func runCLISSHRelayCommand(args []string) error {
 	relay := &cliSSHRelay{
 		listenPort:   *listenPort,
 		upstreamPort: *upstreamPort,
+		recoveryPath: *recoveryPath,
 		controlPath:  filepath.Clean(*controlPath),
 		profile:      strings.TrimSpace(*profile),
 		policyHome:   home,
@@ -195,6 +208,22 @@ func (r *cliSSHRelay) run() error {
 	defer controlListener.Close()
 	if err := os.Chmod(r.controlPath, 0o600); err != nil {
 		return err
+	}
+	if r.recoveryPath != "" {
+		r.route.Store(&cliSSHRelayRoute{
+			state:   cliSSHTunnelState{UpstreamPort: r.upstreamPort},
+			address: net.JoinHostPort("127.0.0.1", strconv.Itoa(r.upstreamPort)),
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			r.superviseSSH(ctx)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
 	}
 	interrupt := make(chan os.Signal, 1)
 	signal.Notify(interrupt, syscall.SIGINT, syscall.SIGTERM)
@@ -296,7 +325,7 @@ func (r *cliSSHRelay) serveControl(connection net.Conn) {
 }
 
 func (r *cliSSHRelay) stats() cliSSHRelayStats {
-	return cliSSHRelayStats{
+	stats := cliSSHRelayStats{
 		PID:              os.Getpid(),
 		StartedAt:        r.startedAt,
 		ListenPort:       r.listenPort,
@@ -307,6 +336,14 @@ func (r *cliSSHRelay) stats() cliSSHRelayStats {
 		Connections:      r.connections.Load(),
 		OK:               true,
 	}
+	if route := r.route.Load(); route != nil {
+		stats.Recover = true
+		stats.UpstreamPort = route.state.UpstreamPort
+		stats.ForwardStartedAt = route.state.StartedAt
+		stats.UpstreamReady = route.address != "" && route.state.RelayPID != 0
+		stats.RetryPaused = route.retryPaused
+	}
+	return stats
 }
 
 type cliRelayBufferedConn struct {
@@ -333,20 +370,38 @@ func (r *cliSSHRelay) serveAccepted(raw net.Conn, applyRoutePolicy bool) {
 	r.serveHTTP(client, applyRoutePolicy)
 }
 
-func (r *cliSSHRelay) dialRelayTarget(ctx context.Context, target string, applyRoutePolicy bool) (net.Conn, error) {
+func (r *cliSSHRelay) dialRelayTarget(ctx context.Context, target string, applyRoutePolicy bool) (net.Conn, *cliSSHRelayRoute, error) {
 	if applyRoutePolicy {
 		skip, err := sshRouteSkipsProxy(r.policyHome, target)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if skip {
-			return dialRouteDirect(ctx, "tcp", target)
+			connection, err := dialRouteDirect(ctx, "tcp", target)
+			return connection, nil, err
 		}
 	}
 	if r.dialUpstream != nil {
-		return r.dialUpstream(ctx, r.upstreamPort, target)
+		connection, err := r.dialUpstream(ctx, r.upstreamPort, target)
+		return connection, nil, err
 	}
-	return dialCLISSHRelayUpstream(ctx, r.upstreamPort, target)
+	if route := r.route.Load(); route != nil {
+		if route.address == "" {
+			return nil, nil, errors.New("SSH forward is reconnecting")
+		}
+		if !applyRoutePolicy {
+			if err := route.verifyDirect(ctx); err != nil {
+				return nil, nil, err
+			}
+		}
+		if route != r.route.Load() {
+			return nil, nil, errors.New("SSH forward changed")
+		}
+		connection, err := dialCLISSHRelayUpstreamAddress(ctx, route.address, target)
+		return connection, route, err
+	}
+	connection, err := dialCLISSHRelayUpstream(ctx, r.upstreamPort, target)
+	return connection, nil, err
 }
 
 func dialRouteDirect(ctx context.Context, network, address string) (net.Conn, error) {
@@ -361,7 +416,7 @@ func (r *cliSSHRelay) serveSOCKS(client *cliRelayBufferedConn, applyRoutePolicy 
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	upstream, err := r.dialRelayTarget(ctx, target, applyRoutePolicy)
+	upstream, route, err := r.dialRelayTarget(ctx, target, applyRoutePolicy)
 	if err != nil {
 		_ = writeCLISOCKS5Reply(client, 0x05)
 		return
@@ -370,7 +425,7 @@ func (r *cliSSHRelay) serveSOCKS(client *cliRelayBufferedConn, applyRoutePolicy 
 	if err := writeCLISOCKS5Reply(client, 0); err != nil {
 		return
 	}
-	r.relayTunnel(client, target, upstream)
+	r.relayTunnel(client, target, upstream, route)
 }
 
 func (r *cliSSHRelay) serveHTTP(client *cliRelayBufferedConn, applyRoutePolicy bool) {
@@ -387,7 +442,7 @@ func (r *cliSSHRelay) serveHTTP(client *cliRelayBufferedConn, applyRoutePolicy b
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	upstream, err := r.dialRelayTarget(ctx, target, applyRoutePolicy)
+	upstream, route, err := r.dialRelayTarget(ctx, target, applyRoutePolicy)
 	if err != nil {
 		writeCLIHTTPProxyStatus(client, http.StatusBadGateway, "Bad Gateway")
 		_ = client.Close()
@@ -400,13 +455,16 @@ func (r *cliSSHRelay) serveHTTP(client *cliRelayBufferedConn, applyRoutePolicy b
 		if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 			return
 		}
-		r.relayTunnel(client, target, upstream)
+		r.relayTunnel(client, target, upstream, route)
 		return
 	}
 	prepareCLIHTTPProxyRequest(request)
 	_ = client.SetDeadline(time.Time{})
 	_ = upstream.SetDeadline(time.Time{})
-	flow := r.beginFlow(client, target, upstream)
+	flow := r.beginFlow(client, target, upstream, route)
+	if flow == nil {
+		return
+	}
 	defer r.endFlow(flow)
 	r.connections.Add(1)
 	defer r.connections.Add(-1)
@@ -438,10 +496,13 @@ func (r *cliSSHRelay) serveHTTP(client *cliRelayBufferedConn, applyRoutePolicy b
 	<-written
 }
 
-func (r *cliSSHRelay) relayTunnel(client net.Conn, target string, upstream net.Conn) {
+func (r *cliSSHRelay) relayTunnel(client net.Conn, target string, upstream net.Conn, route *cliSSHRelayRoute) {
 	_ = client.SetDeadline(time.Time{})
 	_ = upstream.SetDeadline(time.Time{})
-	flow := r.beginFlow(client, target, upstream)
+	flow := r.beginFlow(client, target, upstream, route)
+	if flow == nil {
+		return
+	}
 	defer r.endFlow(flow)
 	r.connections.Add(1)
 	defer r.connections.Add(-1)
@@ -449,20 +510,28 @@ func (r *cliSSHRelay) relayTunnel(client net.Conn, target string, upstream net.C
 	wait.Add(2)
 	go func() {
 		defer wait.Done()
-		_, _ = io.Copy(cliSSHCountingWriter{
+		_, err := io.Copy(cliSSHCountingWriter{
 			writer:  upstream,
 			counter: &r.upload,
 			extra:   &flow.upload,
 		}, client)
+		if err != nil {
+			flow.close()
+			return
+		}
 		closeCLIHalfClose(upstream)
 	}()
 	go func() {
 		defer wait.Done()
-		_, _ = io.Copy(cliSSHCountingWriter{
+		_, err := io.Copy(cliSSHCountingWriter{
 			writer:  client,
 			counter: &r.download,
 			extra:   &flow.download,
 		}, upstream)
+		if err != nil {
+			flow.close()
+			return
+		}
 		closeCLIHalfClose(client)
 	}()
 	wait.Wait()
@@ -557,7 +626,22 @@ func cliSSHRelayChain(profile string) string {
 	return "SSH · " + profile
 }
 
-func (r *cliSSHRelay) beginFlow(client net.Conn, host string, upstream ...net.Conn) *cliSSHRelayFlowState {
+func (r *cliSSHRelay) beginFlow(client net.Conn, host string, upstream net.Conn, route *cliSSHRelayRoute) *cliSSHRelayFlowState {
+	r.flowsMu.Lock()
+	defer r.flowsMu.Unlock()
+	current := r.route.Load()
+	select {
+	case <-r.shutdown:
+		return nil
+	default:
+	}
+	if route != nil && route != current {
+		return nil
+	}
+	profile := r.profile
+	if current != nil && current.state.Name != "" {
+		profile = current.state.Name
+	}
 	flow := &cliSSHRelayFlowState{
 		id: fmt.Sprintf(
 			"%s%d-%d",
@@ -566,19 +650,16 @@ func (r *cliSSHRelay) beginFlow(client net.Conn, host string, upstream ...net.Co
 			r.flowSeq.Add(1),
 		),
 		host:      host,
-		chain:     cliSSHRelayChain(r.profile),
+		chain:     cliSSHRelayChain(profile),
 		client:    client,
+		upstream:  upstream,
+		route:     route,
 		startedAt: time.Now(),
 	}
-	if len(upstream) > 0 {
-		flow.upstream = upstream[0]
-	}
-	r.flowsMu.Lock()
 	if r.active == nil {
 		r.active = map[string]*cliSSHRelayFlowState{}
 	}
 	r.active[flow.id] = flow
-	r.flowsMu.Unlock()
 	return flow
 }
 
@@ -645,22 +726,40 @@ func (r *cliSSHRelay) closeFlows(id string) error {
 		return fmt.Errorf("SSH flow %q is not active", id)
 	}
 	for _, flow := range targets {
-		flow.closeOnce.Do(func() {
-			if flow.client != nil {
-				_ = flow.client.Close()
-			}
-			if flow.upstream != nil {
-				_ = flow.upstream.Close()
-			}
-		})
+		flow.close()
 	}
 	return nil
 }
 
+func (r *cliSSHRelay) closeRouteFlows(route *cliSSHRelayRoute) {
+	r.flowsMu.Lock()
+	var targets []*cliSSHRelayFlowState
+	for _, flow := range r.active {
+		if flow.route == route {
+			targets = append(targets, flow)
+		}
+	}
+	r.flowsMu.Unlock()
+	for _, flow := range targets {
+		flow.close()
+	}
+}
+
+func (f *cliSSHRelayFlowState) close() {
+	f.closeOnce.Do(func() {
+		_ = f.client.Close()
+		_ = f.upstream.Close()
+	})
+}
+
 func dialCLISSHRelayUpstream(ctx context.Context, port int, target string) (net.Conn, error) {
+	return dialCLISSHRelayUpstreamAddress(ctx, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), target)
+}
+
+func dialCLISSHRelayUpstreamAddress(ctx context.Context, address string, target string) (net.Conn, error) {
 	dialer, err := proxy.SOCKS5(
 		"tcp",
-		net.JoinHostPort("127.0.0.1", strconv.Itoa(port)),
+		address,
 		nil,
 		&net.Dialer{},
 	)
@@ -775,6 +874,10 @@ func startCLISSHRelay(state *cliSSHTunnelState) error {
 	if name := strings.TrimSpace(state.Name); name != "" {
 		args = append(args, "--profile", name)
 	}
+	if state.StatePath != "" && (state.Kind == "persistent" || cliSSHTunnelIsAttached(state.Kind)) {
+		state.Recover = true
+		args = append(args, "--recover-state", filepath.Join(runtimeDirectory, cliSSHPersistentStateFile))
+	}
 	if paths, pathErr := resolvePaths("", ""); pathErr == nil && filepath.IsAbs(paths.HomeDir) {
 		args = append(args, "--policy-home", paths.HomeDir)
 	}
@@ -872,35 +975,75 @@ func queryCLISSHRelayFlows(state cliSSHTunnelState) ([]cliSSHRelayFlow, error) {
 	return reply.Flows, nil
 }
 
-func closeCLISSHRelayFlow(id string) error {
-	state, active, err := activeCLIPersistentSSHTunnel()
+func cliSSHFlowRelays() ([]cliSSHTunnelState, error) {
+	directory, err := ensureCLISSHRuntimeDirectory()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if !active {
-		return errors.New("no SSH tunnel is connected")
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		return nil, err
 	}
-	_, err = queryCLISSHRelayRequest(state, cliSSHRelayRequest{
-		Action: "close",
-		ID:     strings.TrimSpace(id),
-	})
-	return err
+	var relays []cliSSHTunnelState
+	persistent, active, inspectErr := activeCLIPersistentSSHTunnel()
+	if active && persistent.RelayControl != "" {
+		relays = append(relays, persistent)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), "transient-") ||
+			!strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		state, err := loadCLISSHTunnelState(filepath.Join(directory, entry.Name()))
+		if err == nil && state.Kind == "transient" && state.RelayControl != "" && state.RelayPID > 0 &&
+			cliSSHRecordedProcessAlive(state.OwnerPID, state.OwnerStart) {
+			relays = append(relays, state)
+		}
+	}
+	return relays, inspectErr
+}
+
+func closeCLISSHRelayFlow(id string) error {
+	id = strings.TrimSpace(id)
+	relays, inspectErr := cliSSHFlowRelays()
+	for _, state := range relays {
+		prefix := cliSSHFlowIDPrefix + strconv.Itoa(state.RelayPID) + "-"
+		if strings.HasPrefix(id, prefix) {
+			_, err := queryCLISSHRelayRequest(state, cliSSHRelayRequest{Action: "close", ID: id})
+			return err
+		}
+	}
+	if inspectErr != nil {
+		return inspectErr
+	}
+	return fmt.Errorf("SSH flow %q is not active", id)
 }
 
 func closeAllCLISSHRelayFlows() error {
-	return closeCLISSHRelayFlow("all")
+	relays, inspectErr := cliSSHFlowRelays()
+	var failures []error
+	if inspectErr != nil {
+		failures = append(failures, inspectErr)
+	}
+	for _, state := range relays {
+		_, err := queryCLISSHRelayRequest(state, cliSSHRelayRequest{Action: "close", ID: "all"})
+		if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ECONNREFUSED) {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
 }
 
 func loadCLISSHRelayFlows() []cliSSHRelayFlow {
-	state, active, err := activeCLIPersistentSSHTunnel()
-	if err != nil || !active {
-		return nil
+	relays, _ := cliSSHFlowRelays()
+	var all []cliSSHRelayFlow
+	for _, state := range relays {
+		flows, err := queryCLISSHRelayFlows(state)
+		if err == nil {
+			all = append(all, flows...)
+		}
 	}
-	flows, err := queryCLISSHRelayFlows(state)
-	if err != nil {
-		return nil
-	}
-	return flows
+	return all
 }
 
 func stopCLISSHRelay(state cliSSHTunnelState) error {
@@ -960,8 +1103,25 @@ func cliSSHRelayProcessMatches(state cliSSHTunnelState) bool {
 		strings.Contains(arguments, state.RelayControl)
 }
 
-func cliSSHRelayReady(state cliSSHTunnelState) bool {
+func cliSSHRelayStatus(state cliSSHTunnelState) (cliSSHRelayStats, bool) {
 	stats, err := queryCLISSHRelay(state, "status")
-	return err == nil && stats.OK && stats.PID == state.RelayPID &&
-		stats.ListenPort == state.Port && stats.UpstreamPort == state.UpstreamPort
+	return stats, err == nil && stats.PID == state.RelayPID && stats.ListenPort == state.Port
+}
+
+func cliSSHRelayReady(state cliSSHTunnelState) bool {
+	stats, live := cliSSHRelayStatus(state)
+	if !live || stats.UpstreamPort != state.UpstreamPort {
+		return false
+	}
+	if stats.Recover {
+		// Initial connect waits for the listener before publishing the state.
+		// Wrapped commands wait until the relay has adopted that state.
+		return (stats.UpstreamReady && stats.matchesForward(state)) ||
+			(state.Pending && cliSSHSOCKSReady(cliSSHUpstreamPort(state)))
+	}
+	return cliSSHSOCKSReady(cliSSHUpstreamPort(state))
+}
+
+func (s cliSSHRelayStats) matchesForward(state cliSSHTunnelState) bool {
+	return s.UpstreamPort == state.UpstreamPort && s.ForwardStartedAt.Equal(state.StartedAt)
 }

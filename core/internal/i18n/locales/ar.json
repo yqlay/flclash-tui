@@ -1,4 +1,7 @@
 {
+  "ssh.reconnecting": "جارٍ إعادة الاتصال",
+  "ssh.waiting_for_forward": "بانتظار SSH",
+  "ssh.recovery_control": "Enter لقطع الاتصال",
   "preferences.save_failed": "تعذّر حفظ حالة الواجهة: %s",
   "settings.draft_conflict": "تعارض في مسودة الإعدادات؛ تم الاحتفاظ بالإدخال. ألغِ التحرير وأعد تحميل الإعدادات الحالية قبل الحفظ.",
   "ui.00b20e67e88d": "SSH الملفات التعريفية غير متاح: %s",

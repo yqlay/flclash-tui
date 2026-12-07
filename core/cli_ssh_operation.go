@@ -20,6 +20,7 @@ const (
 	cliSSHConnectTimeout     = 30 * time.Second
 	cliSSHControlTimeout     = 5 * time.Second
 	cliSSHRemoteProbeTimeout = 10 * time.Second
+	cliSSHShutdownLockFile   = "shutdown.lock"
 )
 
 var cliSSHPendingOperations sync.WaitGroup
@@ -29,8 +30,42 @@ func beginCLISSHOperation(parent context.Context) (context.Context, func()) {
 		parent = context.Background()
 	}
 	ctx, cancel := context.WithTimeout(parent, cliSSHConnectTimeout)
+	watched := make(chan struct{})
+	if directory, err := cliRuntimeDirectory(); err == nil {
+		path := filepath.Join(directory, cliSSHRuntimeDirectoryName, cliSSHShutdownLockFile)
+		if cliSSHShutdownInProgress(path) {
+			cancel()
+		}
+		go func() {
+			defer close(watched)
+			for waitCLISSHOperation(ctx, 100*time.Millisecond) == nil {
+				if cliSSHShutdownInProgress(path) {
+					cancel()
+					return
+				}
+			}
+		}()
+	} else {
+		close(watched)
+	}
 	cliSSHPendingOperations.Add(1)
-	return ctx, func() { cancel(); cliSSHPendingOperations.Done() }
+	return ctx, func() {
+		cancel()
+		<-watched
+		cliSSHPendingOperations.Done()
+	}
+}
+
+func cliSSHShutdownInProgress(path string) bool {
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	// The shutdown process holds the exclusive lock until its cleanup is
+	// done. A stale lock file from a previous run does not cancel anything.
+	err = syscall.Flock(int(file.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+	return errors.Is(err, syscall.EWOULDBLOCK)
 }
 
 func waitCLISSHPendingOperations(timeout time.Duration) error {
@@ -208,6 +243,15 @@ func runCLISSHPendingGuard(path string) error {
 				return err
 			}
 			state = latest
+			committedPath := filepath.Join(filepath.Dir(state.StatePath), cliSSHPersistentStateFile)
+			if committed, err := loadCLISSHTunnelState(committedPath); err == nil &&
+				!committed.Pending && committed.OwnerPID == state.OwnerPID &&
+				committed.OwnerStart == state.OwnerStart && committed.StartedAt.Equal(state.StartedAt) {
+				// The publisher may have exited after committing ownership
+				// and before removing the old staging file.
+				_ = os.Remove(state.StatePath)
+				return nil
+			}
 			if state.AskpassPath != "" && filepath.Dir(state.AskpassPath) == filepath.Dir(state.StatePath) {
 				_ = os.Remove(state.AskpassPath)
 			}

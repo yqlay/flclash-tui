@@ -253,14 +253,14 @@ flclash ssh disconnect home
 B is the machine running FlClash. On A, the machine that already has internet, open a SOCKS5 listener on B with remote dynamic forwarding. Do not use `-D` for this direction; `-D` listens on A.
 
 ```bash
-ssh -f -N -R 10808 -p PORT USER@B
+ssh -f -N -o ExitOnForwardFailure=yes -R 127.0.0.1:10808 -p PORT USER@B
 ```
 
-On B:
+On B, open the TUI and choose **SSH → Capture**. To list the live forwards from
+the shell, run:
 
 ```bash
 flclash ssh attach --list
-flclash ssh attach
 ```
 
 `--list` and the TUI Capture row should show `INBOUND` for `127.0.0.1:10808`. Traffic from B leaves through A. Capture only sees SOCKS already listening on this FlClash machine: `ssh -D` or ControlMaster here, or an inbound `ssh -R`. `ssh -D` on A is invisible to B.
@@ -284,10 +284,10 @@ This fail-closed check prevents a TUN-captured flow from being labelled direct.
 Both persistent and temporary (`flc ssh -u NAME`) commands support `-d`.
 
 `flc ssh COMMAND` opens the default SSH profile, or the only configured
-profile, as a persistent tunnel when none is connected. If the persistent
-tunnel is present but its proxy is down, FlClash rebuilds it before
-running the command. `flclash ssh connect` without a name uses the same
-resolution. If that host already has a live OpenSSH ControlMaster (for example
+profile, as a persistent tunnel when none is connected. A new command can wait
+briefly for the open tunnel to recover before starting.
+`flclash ssh connect` without a name uses the same resolution. If that host
+already has a live OpenSSH ControlMaster (for example
 `ControlMaster auto` in `~/.ssh/config`), connect reuses it: FlClash only adds a
 dynamic SOCKS forward and the local traffic relay. `flclash ssh attach [NAME]`
 does the same capture and never starts a second login. Idle refresh and `ssh list` do not scan. Detach (`ssh disconnect` or `flclash exit`) cancels a ControlMaster
@@ -305,21 +305,48 @@ It does not treat mihomo/Clash mixed-port as an SSH SOCKS. `ssh connect` and
 login. If VS Code is connected with neither
 multiplexing nor `-D`, add `ControlMaster auto` and `ControlPath ~/.ssh/cm-%C`
 to `~/.ssh/config`, reconnect, then capture again. `-u NAME` creates a
-separate temporary tunnel for that command and
-closes it afterwards; an existing persistent tunnel remains open. Commands must
+separate temporary tunnel and HTTP/SOCKS proxy for that command and closes
+them afterwards. With Backend running, its flows appear under SSH in Connections
+and History. An existing persistent tunnel remains open. Commands must
 support proxy environment variables and an HTTP proxy. Tunnel setup is fail-closed, so
 a failed SSH connection never runs the command directly. `flclash ssh import`
 copies concrete OpenSSH `Host` entries from `~/.ssh/config`. `--jump HOST`
 sets ProxyJump without burying it in raw OpenSSH options. OpenSSH's TCP connection
 timeout defaults to 15 seconds (`ConnectTimeout` can override it), while the whole
 connect operation has a 30-second deadline, including authentication and forwarding.
-Control helpers are bounded to 5 seconds; remote probes to 10 seconds.
+Control helpers are bounded to 5 seconds; remote probes to 10 seconds. Managed
+connections use OpenSSH keepalives every 10 seconds when idle, with three
+unanswered probes before disconnecting. The SSH profile can override both settings.
 
-Quitting a frontend cancels its unfinished connects and cleans up owned helpers
-and askpass files, but does not disconnect already committed persistent tunnels
-or terminate captured external SSH masters. If a fixed-port switch has already
-stopped the old tunnel before cancellation, its configuration/default are retained;
-reconnect explicitly instead of expecting a new login during frontend shutdown.
+An active persistent relay keeps the same loopback proxy address across SSH
+disconnects, including when its local port was assigned automatically. For a
+FlClash-managed tunnel, it retries in the background using the saved SSH
+profile. Authentication errors pause retries for user attention. A captured
+forward waits for the original SSH client. For `-D`, the relay can find a
+single replacement listener for the same SSH host and jump host, even if the
+SOCKS port changed. For `-R`, use a fixed reverse port
+such as `10808` so the relay can resume automatically when that port returns.
+If your SSH client runs a plain `ssh -R` command, start it again after it exits
+or supervise it on the client side:
+
+```bash
+AUTOSSH_GATETIME=0 autossh -M 0 -N -o BatchMode=yes \
+  -o ExitOnForwardFailure=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
+  -R 127.0.0.1:10808 -p PORT USER@B
+```
+
+This example assumes key authentication and a known host key. Apps that are
+still running can send new requests through the original proxy as soon as the
+tunnel returns. Connections on the lost transport are closed so the app can
+retry interrupted requests.
+
+When switching from a running or recovering relay, FlClash prepares the target
+before committing the switch. A failed attempt leaves the old proxy address and
+recovery in place, including when both profiles use the same local port.
+Quitting a frontend cancels its unfinished connects and leaves committed
+tunnels running. A full exit also cancels SSH connects from other FlClash
+processes and cleans up owned relays, helpers, and askpass files. External SSH
+clients and their forwards remain running.
 
 `--user` is required for new profiles; the compatibility form `user@host` is
 still accepted and split into Username and Host. Legacy bare-host profiles are
@@ -458,7 +485,11 @@ settings. Lowercase `r` only refreshes the view; it does not rebase a draft.
 
 ## Data and advanced external mode
 
-Default data lives in `~/.config/flclash/`. The Backend socket and single-user ownership lock normally live in `/run/user/<UID>/flclash/`. `--directory` and `--config` select managed data; they do not create a second Backend.
+Default data lives in `~/.config/flclash/`. The Backend socket and single-user
+ownership lock normally live in `/run/user/<UID>/flclash/`. If FlClash started
+with the temporary runtime directory, it continues using it when the system
+creates `/run/user/<UID>`. `--directory` and `--config` select managed data;
+they do not create a second Backend.
 
 To inspect a separately managed Mihomo instance:
 

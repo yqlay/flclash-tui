@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -64,7 +65,7 @@ func TestAttachSOCKSTunnelLeavesUpstreamListener(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	state, err := attachCLISSHSocksTunnel(profile, port)
+	state, err := attachCLISSHSocksTunnel(profile, port, cliSSHTunnelState{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,25 +257,27 @@ func TestEnrichSSHParsedCommandUsesDashGAndConfigFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", binDirectory)
-	parsed := enrichSSHParsedCommand(cliSSHParsedCommand{Host: "lab-enrich-g", Port: 22})
+	parsed := enrichSSHParsedCommand(cliSSHParsedCommand{Host: "lab-enrich-g"})
 	if parsed.User != "deploy" || parsed.Port != 2200 || parsed.ControlSocket != "/tmp/cm.sock" || !parsed.Master {
 		t.Fatalf("ssh -G fill = %+v", parsed)
 	}
-	parsed = enrichSSHParsedCommand(cliSSHParsedCommand{
-		Host:       "lab-enrich-f",
-		Port:       22,
-		ConfigFile: "/tmp/vscode.cfg",
-	})
+	parsed = enrichSSHParsedCommand(parseSSHCommandLine([]string{"ssh", "-F", "/tmp/vscode.cfg", "lab-enrich-f"}))
 	if parsed.User != "vscodeuser" || parsed.Port != 2222 ||
 		len(parsed.DynamicPorts) != 1 || parsed.DynamicPorts[0] != 0 {
 		t.Fatalf("ssh -G -F fill = %+v", parsed)
+	}
+	explicit := enrichSSHParsedCommand(parseSSHCommandLine([]string{"ssh", "-p", "22", "lab-explicit-port"}))
+	if explicit.Port != 22 {
+		t.Fatalf("configured port overrode explicit SSH port: %+v", explicit)
 	}
 	logged, err := os.ReadFile(logPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(logged), "-F /tmp/vscode.cfg") {
-		t.Fatalf("ssh -G did not receive VS Code -F:\n%s", logged)
+	for _, want := range []string{"-G lab-enrich-g\n", "-G -F /tmp/vscode.cfg lab-enrich-f\n", "-G -p 22 lab-explicit-port\n"} {
+		if !strings.Contains(string(logged), want) {
+			t.Fatalf("ssh -G missing %q in:\n%s", want, logged)
+		}
 	}
 }
 
@@ -484,7 +487,7 @@ func TestDiscoverWindowsSSHExeSOCKS(t *testing.T) {
 			ConfigPath: configPath,
 			Processes: []windowsSSHProcess{{
 				PID:         42,
-				CommandLine: `"C:\Program Files\OpenSSH\ssh.exe" -T -D ` + strconv.Itoa(port) + ` "lab" bash`,
+				CommandLine: `"C:\Program Files\OpenSSH\ssh.exe" -T -D ` + strconv.Itoa(port) + ` -J lab-jump "lab" bash`,
 			}},
 		}, nil
 	}
@@ -497,8 +500,18 @@ func TestDiscoverWindowsSSHExeSOCKS(t *testing.T) {
 	candidates := discoverWindowsSSHSocksCandidates()
 	if len(candidates) != 1 || candidates[0].SocksPort != port ||
 		candidates[0].Host != "172.28.9.43" || candidates[0].Username != "dell" ||
-		candidates[0].Port != 10110 || candidates[0].Kind != cliSSHCaptureSOCKSKind {
+		candidates[0].Port != 10110 || candidates[0].Kind != cliSSHCaptureSOCKSKind || candidates[0].Jump != "lab-jump" {
 		t.Fatalf("windows socks candidates = %+v", candidates)
+	}
+	profile := cliSSHProfile{Host: "172.28.9.43", Username: "dell", Port: 10110}
+	capture := cliSSHSOCKSCaptureState(candidates[0], false)
+	if got, err := findCLISSHReplacementSOCKS(context.Background(), capture, profile); got != port || err != nil {
+		t.Fatalf("recover Windows SOCKS captured through a jump host = %d, %v", got, err)
+	}
+	otherJump := "different-jump"
+	capture.CaptureJump = &otherJump
+	if got, err := findCLISSHReplacementSOCKS(context.Background(), capture, profile); got != 0 || err == nil {
+		t.Fatalf("recovery accepted a SOCKS listener on a different jump route = %d, %v", got, err)
 	}
 }
 
@@ -867,9 +880,9 @@ func TestFindCLILiveSSHSocksReverse(t *testing.T) {
 		Host: "127.0.0.1",
 		Port: 22,
 	}
-	socksPort, ok := findCLILiveSSHSocks(profile)
-	if !ok || socksPort != port {
-		t.Fatalf("want socksPort=%d, got %d (ok=%v)", port, socksPort, ok)
+	candidate, ok := findCLILiveSSHSocks(profile)
+	if !ok || candidate.SocksPort != port || candidate.Kind != cliSSHCaptureReverseSOCKSKind {
+		t.Fatalf("want reverse SOCKS port %d, got %+v (ok=%v)", port, candidate, ok)
 	}
 
 	outbound := cliSSHProfile{
@@ -877,8 +890,8 @@ func TestFindCLILiveSSHSocksReverse(t *testing.T) {
 		Host: "127.0.0.1",
 		Port: 22,
 	}
-	if outPort, ok := findCLILiveSSHSocks(outbound); ok || outPort != 0 {
-		t.Fatalf("outbound profile must not match reverse socks, got port=%d, ok=%v", outPort, ok)
+	if candidate, ok := findCLILiveSSHSocks(outbound); ok {
+		t.Fatalf("outbound profile must not match reverse socks, got %+v", candidate)
 	}
 }
 

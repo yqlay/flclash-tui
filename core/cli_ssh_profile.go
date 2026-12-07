@@ -491,6 +491,21 @@ func connectCLISSHProfileWithCredentialsContext(parent context.Context, name str
 			_ = clearCLISSHLastError(profile.Name)
 			return old, true, nil
 		}
+		if stats, supervised := cliSSHRecoveryStatus(old); supervised {
+			if !cliSSHTunnelOwnsMaster(old) || !stats.RetryPaused {
+				return old, false, cliSSHRecoveryError(old, stats.RetryPaused)
+			}
+			profile, err = prepareCLISSHProfileCredentials(profile, credentials)
+			if err == nil {
+				var replacement cliSSHTunnelState
+				replacement, err = startCLISSHTunnel(profile, "reconnect")
+				if err == nil {
+					return awaitCLISSHReplacement(ctx, old, replacement)
+				}
+			}
+			_ = saveCLISSHLastError(profile.Name, err.Error())
+			return old, false, err
+		}
 	}
 	if _, ok := findCLILiveSSHMaster(profile); !ok {
 		if _, socksOK := findCLILiveSSHSocks(profile); !socksOK {
@@ -499,6 +514,13 @@ func connectCLISSHProfileWithCredentialsContext(parent context.Context, name str
 				_ = saveCLISSHLastError(profile.Name, err.Error())
 				return cliSSHTunnelState{}, false, err
 			}
+		}
+	}
+	if oldActive {
+		if _, supervised := cliSSHRecoveryStatus(old); supervised {
+			return switchCLISSHSupervised(profile, old, func(withRelay bool) (cliSSHTunnelState, error) {
+				return prepareCLIPersistentSSHTunnel(profile, withRelay, old.UpstreamPort)
+			})
 		}
 	}
 	if oldActive && strings.EqualFold(old.Name, profile.Name) {
@@ -1193,6 +1215,10 @@ func loadCLISSHProfileViews() ([]cliSSHProfileView, error) {
 			view.SocksOnly = active.Kind == cliSSHAttachedSOCKSKind
 			view.Reverse = active.Reverse
 			view.Ready = cliSSHTunnelReady(active)
+			if !view.Ready {
+				stats, supervised := cliSSHRecoveryStatus(active)
+				view.Recovering = supervised && !stats.RetryPaused
+			}
 			view.SocksPort = active.Port
 			view.StartedAt = active.StartedAt
 		}
