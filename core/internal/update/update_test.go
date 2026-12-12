@@ -20,7 +20,7 @@ import (
 
 func TestMain(m *testing.M) {
 	if Version == "" {
-		Version = "1.0.3"
+		Version = "1.0.4"
 	}
 	os.Exit(m.Run())
 }

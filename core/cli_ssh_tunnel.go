@@ -1028,16 +1028,25 @@ func cliSSHSOCKSReady(port int) bool {
 }
 
 func probeCLISSHSOCKS(port int, timeout time.Duration) error {
+	return probeCLISSHSOCKSContext(context.Background(), port, timeout)
+}
+
+func probeCLISSHSOCKSContext(ctx context.Context, port int, timeout time.Duration) error {
 	if port < 1 || port > 65535 {
 		return errors.New("SSH SOCKS5 port is invalid")
 	}
 	var last error
 	for _, host := range []string{"127.0.0.1", "::1"} {
-		if err := probeCLISSHSOCKSHost(host, port, timeout); err == nil {
-			return nil
-		} else {
-			last = err
+		if err := ctx.Err(); err != nil {
+			return err
 		}
+		probeCtx, cancel := context.WithTimeout(ctx, timeout)
+		err := probeCLISSHSOCKSAddress(probeCtx, net.JoinHostPort(host, strconv.Itoa(port)))
+		cancel()
+		if err == nil {
+			return nil
+		}
+		last = err
 	}
 	if last == nil {
 		last = errors.New("SSH SOCKS5 port is not accepting connections")
@@ -1088,12 +1097,6 @@ func probeCLIHTTPProxyHost(host string, port int, timeout time.Duration) error {
 		return errors.New("listener is not an HTTP proxy")
 	}
 	return nil
-}
-
-func probeCLISSHSOCKSHost(host string, port int, timeout time.Duration) error {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	return probeCLISSHSOCKSAddress(ctx, net.JoinHostPort(host, strconv.Itoa(port)))
 }
 
 func probeCLISSHSOCKSAddress(ctx context.Context, address string) error {

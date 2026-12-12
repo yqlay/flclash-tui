@@ -398,6 +398,11 @@ func (r *cliSSHRelay) dialRelayTarget(ctx context.Context, target string, applyR
 			return nil, nil, errors.New("SSH forward changed")
 		}
 		connection, err := dialCLISSHRelayUpstreamAddress(ctx, route.address, target)
+		if err != nil {
+			// The listener may still exist while SSH stops answering. Ask for
+			// one SOCKS check on the next poll, coalescing concurrent failures.
+			route.dialFailed.Store(true)
+		}
 		return connection, route, err
 	}
 	connection, err := dialCLISSHRelayUpstream(ctx, r.upstreamPort, target)

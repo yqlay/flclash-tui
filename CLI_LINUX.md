@@ -326,6 +326,12 @@ forward waits for the original SSH client. For `-D`, the relay can find a
 single replacement listener for the same SSH host and jump host, even if the
 SOCKS port changed. For `-R`, use a fixed reverse port
 such as `10808` so the relay can resume automatically when that port returns.
+
+On systems with Linux socket diagnostics, the relay checks the local listener
+without opening extra SSH channels after the first SOCKS handshake. It repeats
+the handshake if a connection attempt fails or socket diagnostics are unavailable.
+A timeout during this check leaves existing transfers open.
+
 If your SSH client runs a plain `ssh -R` command, start it again after it exits
 or supervise it on the client side:
 

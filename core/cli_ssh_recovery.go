@@ -13,10 +13,16 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-const cliSSHRecoveryPoll = 2 * time.Second
+const (
+	cliSSHRecoveryPoll = 2 * time.Second
+	// An explicitly selected -R listener may need a round trip over a busy
+	// SSH connection. Discovery of unrelated ports keeps its short deadline.
+	cliSSHGreetingTimeout = 3 * time.Second
+)
 
 // Each route belongs to one SSH transport. The relay listeners and their
 // counters survive while this route is unavailable or being replaced.
@@ -24,6 +30,7 @@ type cliSSHRelayRoute struct {
 	state       cliSSHTunnelState
 	address     string
 	retryPaused bool
+	dialFailed  atomic.Bool
 
 	directMu sync.Mutex
 	directOK bool
@@ -97,6 +104,7 @@ func (r *cliSSHRelay) watchSSHForward(ctx context.Context, initial cliSSHTunnelS
 		}
 	}()
 	state := initial
+	var listener cliSSHForwardListener
 	var nextAttempt time.Time
 	retryDelay := cliSSHRecoveryPoll
 	paused := false
@@ -113,6 +121,7 @@ func (r *cliSSHRelay) watchSSHForward(ctx context.Context, initial cliSSHTunnelS
 			}
 			nextAttempt, retryDelay, paused = time.Time{}, cliSSHRecoveryPoll, false
 			state = current
+			listener = cliSSHForwardListener{}
 		}
 		if attempt != nil {
 			select {
@@ -132,11 +141,16 @@ func (r *cliSSHRelay) watchSSHForward(ctx context.Context, initial cliSSHTunnelS
 		}
 
 		previousRoute := r.route.Load()
-		address := readyCLISSHSOCKSAddress(ctx, state.UpstreamPort)
-		if address != "" && previousRoute != nil && previousRoute.address == "" &&
-			state.Kind == cliSSHAttachedSOCKSKind && !capturedCLISSHForwardOwnerOK(state) {
-			address = ""
+		recheck := previousRoute != nil && previousRoute.dialFailed.Swap(false)
+		listener = listener.check(ctx, state.UpstreamPort, recheck)
+		if ctx.Err() != nil {
+			return
 		}
+		if listener.address != "" && previousRoute != nil && previousRoute.address == "" &&
+			state.Kind == cliSSHAttachedSOCKSKind && !capturedCLISSHForwardOwnerOK(state) {
+			listener = cliSSHForwardListener{}
+		}
+		address := listener.address
 		r.setSSHRoute(state, address, paused && address == "")
 		if address != "" {
 			if previousRoute != nil && previousRoute.address == "" {
@@ -180,19 +194,59 @@ func (r *cliSSHRelay) logSSHRecovery(state cliSSHTunnelState) {
 }
 
 func readyCLISSHSOCKSAddress(ctx context.Context, port int) string {
+	return (cliSSHForwardListener{}).check(ctx, port, false).address
+}
+
+// Only the supervisor owns this cache. A profile switch always invalidates it,
+// including a switch which reuses the same port.
+type cliSSHForwardListener struct {
+	address string
+	cookie  uint64
+}
+
+func (l cliSSHForwardListener) check(ctx context.Context, port int, recheck bool) cliSSHForwardListener {
 	if port < 1 || port > 65535 {
-		return ""
+		return cliSSHForwardListener{}
+	}
+	if l.address != "" {
+		cookie := cliSSHListenerCookie(l.address)
+		if l.cookie != 0 && cookie != 0 {
+			if cookie != l.cookie {
+				// A new listener took the port between polls. Retire the old
+				// transport and require a fresh SOCKS and owner check.
+				return cliSSHForwardListener{}
+			}
+			if !recheck {
+				return l
+			}
+		}
+		return l.probe(ctx, l.address, cookie)
 	}
 	for _, host := range []string{"127.0.0.1", "::1"} {
+		if ctx.Err() != nil {
+			break
+		}
 		address := net.JoinHostPort(host, strconv.Itoa(port))
-		probeCtx, cancel := context.WithTimeout(ctx, time.Second)
-		err := probeCLISSHSOCKSAddress(probeCtx, address)
-		cancel()
-		if err == nil {
-			return address
+		if listener := l.probe(ctx, address, cliSSHListenerCookie(address)); listener.address != "" {
+			return listener
 		}
 	}
-	return ""
+	return cliSSHForwardListener{}
+}
+
+func (l cliSSHForwardListener) probe(ctx context.Context, address string, cookie uint64) cliSSHForwardListener {
+	probeCtx, cancel := context.WithTimeout(ctx, cliSSHGreetingTimeout)
+	defer cancel()
+	err := probeCLISSHSOCKSAddress(probeCtx, address)
+	if err == nil {
+		return cliSSHForwardListener{address: address, cookie: cookie}
+	}
+	// A new -R greeting travels through SSH. Its deadline says nothing
+	// about established streams. Only trust a previously verified endpoint.
+	if l.address == address && (probeCtx.Err() == context.DeadlineExceeded || os.IsTimeout(err)) {
+		return l
+	}
+	return cliSSHForwardListener{}
 }
 
 func recoverCLISSHForward(ctx context.Context, old cliSSHTunnelState) (cliSSHTunnelState, error) {

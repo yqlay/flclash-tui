@@ -1,3 +1,9 @@
+## FlClash TUI v1.0.4
+
+- Keep active transfers open when a new SOCKS handshake times out on a verified SSH forward. Allow up to three seconds for a selected forward to respond during capture and recovery.
+- Check the local listener through Linux socket diagnostics when available. Idle checks no longer open a new SSH channel every two seconds on supported systems. Failed requests trigger a fresh SOCKS check.
+- Detect a replacement listener on the same port and verify it before resuming traffic. After upgrading, reopen the TUI and reconnect or recapture the SSH forward to load the new relay.
+
 ## FlClash TUI v1.0.3
 
 - Reconnect managed SSH tunnels in the background while keeping the local proxy address. Capture can find a replacement SOCKS listener for the same SSH host and jump host. Captured reverse tunnels resume when the client restores their original reverse port.

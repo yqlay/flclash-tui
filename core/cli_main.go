@@ -14,7 +14,7 @@ import (
 	"syscall"
 )
 
-const cliVersion = "1.0.3"
+const cliVersion = "1.0.4"
 
 type controllerOptions struct {
 	address    string

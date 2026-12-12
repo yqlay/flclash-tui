@@ -543,7 +543,7 @@ func prepareCLISSHSocksTunnel(profile cliSSHProfile, socksPort int, capture cliS
 	if err := validateCLISSHProfile(profile); err != nil {
 		return cliSSHTunnelState{}, err
 	}
-	if err := probeCLISSHSOCKS(socksPort, time.Second); err != nil {
+	if err := probeCLISSHSOCKSContext(cliSSHOperationContext(profile.operationContext), socksPort, cliSSHGreetingTimeout); err != nil {
 		return cliSSHTunnelState{}, fmt.Errorf("SSH SOCKS5 on 127.0.0.1:%d is unavailable: %w", socksPort, err)
 	}
 	state := cliSSHTunnelState{

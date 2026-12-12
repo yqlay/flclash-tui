@@ -18,6 +18,142 @@ import (
 	"time"
 )
 
+func TestSSHForwardListenerDoesNotOpenIdleChannels(t *testing.T) {
+	for _, address := range []string{"127.0.0.1:0", "[::1]:0"} {
+		t.Run(address, func(t *testing.T) {
+			upstream, err := net.Listen("tcp", address)
+			if err != nil {
+				t.Skipf("loopback unavailable: %v", err)
+			}
+			defer upstream.Close()
+			address := upstream.Addr().String()
+			port := upstream.Addr().(*net.TCPAddr).Port
+			if cliSSHListenerCookie(address) == 0 {
+				t.Skip("kernel socket diagnostics unavailable")
+			}
+			var accepted atomic.Int32
+			go func() {
+				for {
+					c, err := upstream.Accept()
+					if err != nil {
+						return
+					}
+					accepted.Add(1)
+					_, _ = readCLIInboundSOCKS5(c)
+					_ = c.Close()
+				}
+			}()
+			ctx := context.Background()
+			listener := (cliSSHForwardListener{}).check(ctx, port, false)
+			if listener.address != address || listener.cookie == 0 {
+				t.Fatalf("initial SOCKS verification failed: %+v", listener)
+			}
+			for range 3 {
+				if next := listener.check(ctx, port, false); next != listener {
+					t.Fatalf("unchanged listener was retired: %+v", next)
+				}
+			}
+			if n := accepted.Load(); n != 1 {
+				t.Fatalf("opened %d SSH channels, expected only the initial SOCKS check", n)
+			}
+			if next := listener.check(ctx, port, true); next != listener || accepted.Load() != 2 {
+				t.Fatal("did not recheck SOCKS after a failed request")
+			}
+			_ = upstream.Close()
+			replacement, err := net.Listen("tcp", address)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer replacement.Close()
+			go acceptCLITestSOCKS(replacement)
+			if next := listener.check(ctx, port, false); next.address != "" {
+				t.Fatal("same-port replacement inherited verification from the retired listener")
+			}
+			if next := (cliSSHForwardListener{}).check(ctx, port, false); next.address != address || next.cookie == listener.cookie {
+				t.Fatalf("replacement was not independently verified: %+v", next)
+			}
+		})
+	}
+}
+
+func TestSSHSlowSOCKSGreetingPreservesVerifiedFlow(t *testing.T) {
+	// Exercise the fallback used when socket diagnostics are unavailable.
+	// Handle one real CONNECT, then leave new SOCKS greetings unanswered.
+	socks := listenCLITestTCP(t)
+	defer socks.Close()
+	go func() {
+		c, err := socks.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		if _, err := readCLIInboundSOCKS5(c); err == nil && writeCLISOCKS5Reply(c, 0) == nil {
+			_, _ = io.Copy(c, c)
+		}
+	}()
+	listener := cliSSHForwardListener{address: socks.Addr().String()}
+	state := cliSSHTunnelState{UpstreamPort: socks.Addr().(*net.TCPAddr).Port, RelayPID: os.Getpid(), Reverse: true}
+	relay := &cliSSHRelay{}
+	relay.setSSHRoute(state, listener.address, false)
+	public := listenCLITestTCP(t)
+	defer public.Close()
+	go func() { _ = relay.acceptLoop(public, true) }()
+	stream := dialCLITestHTTPConnect(t, public.Addr().(*net.TCPAddr).Port, "test.invalid:443")
+	defer stream.Close()
+	echo := func() {
+		t.Helper()
+		_ = stream.SetDeadline(time.Now().Add(time.Second))
+		if _, err := io.WriteString(stream, "data"); err != nil {
+			t.Fatal(err)
+		}
+		var buf [4]byte
+		if _, err := io.ReadFull(stream, buf[:]); err != nil || string(buf[:]) != "data" {
+			t.Fatalf("lost established stream: %q (%v)", buf, err)
+		}
+	}
+	echo()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if conn, route, err := relay.dialRelayTarget(ctx, "test.invalid:443", true); err == nil || conn != nil || route == nil || !route.dialFailed.Load() {
+		t.Fatal("failed dial did not request a SOCKS recheck")
+	}
+	probeCtx, endProbe := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer endProbe()
+	next := listener.probe(probeCtx, listener.address, 0)
+	relay.setSSHRoute(state, next.address, false)
+	echo()
+	if !relay.stats().UpstreamReady || relay.stats().Connections != 1 {
+		t.Fatal("slow greeting retired the active route")
+	}
+	firstCtx, endFirst := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer endFirst()
+	if first := (cliSSHForwardListener{}).probe(firstCtx, listener.address, 0); first.address != "" {
+		t.Fatal("trusted a new listener without completing a greeting")
+	}
+	_ = socks.Close()
+	if next := listener.check(context.Background(), state.UpstreamPort, false); next.address != "" {
+		t.Fatal("lost listener remained ready")
+	}
+}
+
+func TestSSHSlowReverseListenerCanRecover(t *testing.T) {
+	upstream := listenCLITestTCP(t)
+	defer upstream.Close()
+	go func() {
+		c, err := upstream.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		time.Sleep(1450 * time.Millisecond)
+		_, _ = readCLIInboundSOCKS5(c)
+	}()
+	port := upstream.Addr().(*net.TCPAddr).Port
+	if got := readyCLISSHSOCKSAddress(context.Background(), port); got != upstream.Addr().String() {
+		t.Fatalf("slow but usable SSH forward did not recover, got %q", got)
+	}
+}
+
 func TestSSHReverseCaptureKeepsProxyAcrossDisconnect(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	previousRuntime := cliRuntimeDirectoryOverride
